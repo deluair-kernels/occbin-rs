@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/occbin-core",
+    "crates/occbin-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/deluair/occbin-rs"
+authors = ["Md Deluair Hossen <deluair@deluair.com>"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

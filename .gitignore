@@ -1,0 +1,12 @@
+target/
+__pycache__/
+*.pyc
+.DS_Store
+.status
+.prompt.txt
+.runner.sh
+.run.log
+.events.jsonl
+.last.md
+*.DONE
+benchmarks/reference_c

@@ -1,0 +1,19 @@
+[package]
+name = "occbin-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "CLI and in-process benchmark runner for occbin-rs."
+
+[dependencies]
+occbin-core = { path = "../occbin-core" }
+
+[[bin]]
+name = "occbin"
+path = "src/main.rs"
+
+[[bin]]
+name = "occbin-bench"
+path = "src/bin/bench.rs"
