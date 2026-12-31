@@ -9,20 +9,25 @@ Independently implements:
   3. Guerrieri & Iacoviello (2017) Inversion Filter with exact -log|det(H Q_t)| Jacobian
   4. Giovannini, Pfeiffer & Ratto (2021) Piecewise-Linear Kalman Filter (PKF) + Durbin-Koopman Smoother (PKS)
 
-Asserts exact numerical parity across Rust (SparseCols + Dense), Clang -O3 C, and Python/SciPy,
+Asserts exact numerical parity across Rust (SparseCols + Dense), Clang -O3 C, R and Python/SciPy,
 measures 7+ run medians on the same host, and writes benchmarks/results.json.
 """
 
+import csv
+import hashlib
 import json
 import math
 import platform
+import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 import numpy as np
+import scipy
 from scipy import linalg as spla
 
 
@@ -89,13 +94,16 @@ def eval_regime(fx: dict, cur: int, x: np.ndarray) -> int:
     return nxt
 
 
-def backward_recursion_py(fx: dict, reg_seq: list, eps1: np.ndarray, compute_q1: bool = False):
-    n = fx["n_vars"]
+def backward_recursion_py(
+    fx: dict, reg_seq: list, eps1: np.ndarray, compute_q1: bool = False
+):
     t_last = 0
     for i in range(len(reg_seq) - 1, -1, -1):
         if reg_seq[i] != 0:
             t_last = i + 1
             break
+    if t_last >= len(reg_seq):
+        raise RuntimeError("horizon exhausted")
     if t_last == 0:
         q1 = fx["q_ref"] if compute_q1 else None
         return [], [], fx["q_ref"] @ eps1, q1, 0
@@ -111,14 +119,18 @@ def backward_recursion_py(fx: dict, reg_seq: list, eps1: np.ndarray, compute_q1:
         M = reg["b"] + reg["a"] @ P_next
         lu_piv = spla.lu_factor(M, check_finite=False)
         P_list[tau] = spla.lu_solve(lu_piv, -reg["c"], check_finite=False)
-        rhs_d = -reg["d"] if tau + 1 == t_last else -(reg["d"] + reg["a"] @ d_list[tau + 1])
+        rhs_d = (
+            -reg["d"] if tau + 1 == t_last else -(reg["d"] + reg["a"] @ d_list[tau + 1])
+        )
         d_list[tau] = spla.lu_solve(lu_piv, rhs_d, check_finite=False)
         if tau == 0:
             if compute_q1:
                 q1 = spla.lu_solve(lu_piv, -reg["e"], check_finite=False)
                 shock_impact = q1 @ eps1
             else:
-                shock_impact = spla.lu_solve(lu_piv, -(reg["e"] @ eps1), check_finite=False)
+                shock_impact = spla.lu_solve(
+                    lu_piv, -(reg["e"] @ eps1), check_finite=False
+                )
     return P_list, d_list, shock_impact, q1, t_last
 
 
@@ -137,7 +149,8 @@ def simulate_occbin_py(fx: dict):
 
     for t in range(T):
         eps1 = shocks[t]
-        if t == 0:
+        if t % 171 == 0:
+            x_prev = np.zeros(n)
             r_guess = [0] * H
         else:
             r_guess = r_guess[1:] + [0]
@@ -148,7 +161,9 @@ def simulate_occbin_py(fx: dict):
             key = tuple(r_guess)
             visited.add(key)
 
-            P_list, d_list, shock_impact, _, t_last = backward_recursion_py(fx, r_guess, eps1, False)
+            P_list, d_list, shock_impact, _, t_last = backward_recursion_py(
+                fx, r_guess, eps1, False
+            )
             x_cur = x_prev
             r_next = [0] * H
             x1 = None
@@ -183,6 +198,8 @@ def simulate_occbin_py(fx: dict):
             else:
                 r_guess = r_next
 
+        else:
+            raise RuntimeError(f"simulation failed at {t}")
         out_regimes[t] = r_guess[0]
         out_states[t] = x1
         x_prev = x1
@@ -190,7 +207,9 @@ def simulate_occbin_py(fx: dict):
     return out_states, out_regimes, total_iters
 
 
-def inversion_filter_py(fx: dict, ys: np.ndarray, H_obs: np.ndarray, sigma_eps: np.ndarray):
+def inversion_filter_py(
+    fx: dict, ys: np.ndarray, H_obs: np.ndarray, sigma_eps: np.ndarray
+):
     T, k = ys.shape
     H = fx["max_horizon"]
     n = fx["n_vars"]
@@ -215,7 +234,9 @@ def inversion_filter_py(fx: dict, ys: np.ndarray, H_obs: np.ndarray, sigma_eps: 
         for _ in range(40):
             total_evals += 1
             visited.add(tuple(r_guess))
-            P_list, d_list, _, q1, t_last = backward_recursion_py(fx, r_guess, zero_eps, True)
+            P_list, d_list, _, q1, t_last = backward_recursion_py(
+                fx, r_guess, zero_eps, True
+            )
             if t_last == 0:
                 base_x = P_ref @ x_prev
                 Q1 = Q_ref
@@ -224,7 +245,13 @@ def inversion_filter_py(fx: dict, ys: np.ndarray, H_obs: np.ndarray, sigma_eps: 
                 Q1 = q1
             J = H_obs @ Q1
             rhs = y_t - H_obs @ base_x
-            eps_cand = spla.solve(J, rhs, check_finite=False)
+            try:
+                eps_cand = np.linalg.solve(J, rhs)
+            except np.linalg.LinAlgError:
+                if not t_last:
+                    raise
+                r_guess = [0] * H
+                continue
             _, log_abs_det_j = np.linalg.slogdet(J)
 
             impact = Q1 @ eps_cand
@@ -242,16 +269,28 @@ def inversion_filter_py(fx: dict, ys: np.ndarray, H_obs: np.ndarray, sigma_eps: 
                 r_next[tau - 1] = eval_regime(fx, r_guess[tau - 1], x_cur)
 
             if r_next == r_guess:
-                total_ll += const_term - 0.5 * float(eps_cand @ sig_inv @ eps_cand) - float(log_abs_det_j)
+                total_ll += (
+                    const_term
+                    - 0.5 * float(eps_cand @ sig_inv @ eps_cand)
+                    - float(log_abs_det_j)
+                )
                 prev_seq = r_guess
                 x_prev = x1
                 break
             r_guess = r_next
 
+        else:
+            raise RuntimeError(f"inversion failed at {t}")
     return total_ll, total_evals
 
 
-def pkf_pks_py(fx: dict, ys: np.ndarray, H_obs: np.ndarray, sigma_eps: np.ndarray, R_meas: np.ndarray):
+def pkf_pks_py(
+    fx: dict,
+    ys: np.ndarray,
+    H_obs: np.ndarray,
+    sigma_eps: np.ndarray,
+    R_meas: np.ndarray,
+):
     T, m = ys.shape
     H = fx["max_horizon"]
     n = fx["n_vars"]
@@ -273,7 +312,9 @@ def pkf_pks_py(fx: dict, ys: np.ndarray, H_obs: np.ndarray, sigma_eps: np.ndarra
         visited = set()
         for it in range(30):
             visited.add(tuple(r_guess))
-            P_list, d_list, _, q1, t_last = backward_recursion_py(fx, r_guess, zero_eps, True)
+            P_list, d_list, _, q1, t_last = backward_recursion_py(
+                fx, r_guess, zero_eps, True
+            )
             if t_last == 0:
                 P_t, d_t, Q_t = P_ref, np.zeros(n), Q_ref
             else:
@@ -285,7 +326,11 @@ def pkf_pks_py(fx: dict, ys: np.ndarray, H_obs: np.ndarray, sigma_eps: np.ndarra
             F_t = H_obs @ cov_pred @ H_obs.T + R_meas
             F_inv = np.linalg.inv(F_t)
             _, log_det_f = np.linalg.slogdet(F_t)
-            ll_t = -0.5 * (m * math.log(2.0 * math.pi) + float(log_det_f) + float(v_t @ F_inv @ v_t))
+            ll_t = -0.5 * (
+                m * math.log(2.0 * math.pi)
+                + float(log_det_f)
+                + float(v_t @ F_inv @ v_t)
+            )
             K_t = cov_pred @ H_obs.T @ F_inv
             x_filt = x_pred + K_t @ v_t
             I_KH = np.eye(n) - K_t @ H_obs
@@ -308,7 +353,7 @@ def pkf_pks_py(fx: dict, ys: np.ndarray, H_obs: np.ndarray, sigma_eps: np.ndarra
                     x_cur = x_cur + impact
                 r_next[tau - 1] = eval_regime(fx, r_guess[tau - 1], x_cur)
 
-            if r_next == r_guess or tuple(r_next) in visited or it == 29:
+            if r_next == r_guess:
                 total_ll += ll_t
                 prev_seq = r_guess
                 steps.append((P_t, d_t, Q_t, x_pred, cov_pred, v_t, F_inv, K_t))
@@ -317,16 +362,20 @@ def pkf_pks_py(fx: dict, ys: np.ndarray, H_obs: np.ndarray, sigma_eps: np.ndarra
                 break
             r_guess = r_next
 
+        else:
+            raise RuntimeError(f"PKF failed at {t}")
     # Durbin-Koopman / Bryson-Frazier backward smoother
     lam_fut = np.zeros(n)
     Lam_fut = np.zeros((n, n))
     x_sm = np.zeros((T, n))
+    cov_sm = np.empty((T, n, n))
     eps_sm = np.zeros((T, k))
     for t in range(T - 1, -1, -1):
         P_t, d_t, Q_t, x_pred, cov_pred, v_t, F_inv, K_t = steps[t]
         I_KH = np.eye(n) - K_t @ H_obs
         r_t = H_obs.T @ (F_inv @ v_t) + I_KH.T @ lam_fut
         N_t = H_obs.T @ F_inv @ H_obs + I_KH.T @ Lam_fut @ I_KH
+        cov_sm[t] = cov_pred - cov_pred @ N_t @ cov_pred
         x_sm[t] = x_pred + cov_pred @ r_t
         eps_sm[t] = sigma_eps @ (Q_t.T @ r_t)
         lam_fut = P_t.T @ r_t
@@ -340,238 +389,296 @@ def pkf_pks_py(fx: dict, ys: np.ndarray, H_obs: np.ndarray, sigma_eps: np.ndarra
         recon = P_t @ xp + d_t + Q_t @ eps_sm[t]
         max_res = max(max_res, float(np.max(np.abs(x_sm[t] - recon))))
 
-    return total_ll, max_res
+    return total_ll, max_res, x_sm, eps_sm
 
 
-def state_checksum(states: np.ndarray) -> float:
-    flat = states.ravel()
-    w = 1.0 + (np.arange(flat.size) % 17) * 0.125
-    return float(np.dot(flat, w))
+KEYS = ["nk", "credit", "wage", "stress"]
+DATA = Path("data/us_nk_dsge.csv")
 
 
-def time_fn(fn, n_runs: int, warmup: int = 2):
-    out = None
-    for _ in range(warmup):
+def r_fixture(path, fx):
+    # Base R dget syntax for matrices, binary doubles for long shock paths.
+    def mat(a):
+        return f"matrix(c({','.join(str(float(v)) for v in a.flat)}),{a.shape[0]},byrow=TRUE)"
+
+    regs = [
+        "list(" + ",".join(k + "=" + mat(v) for k, v in r.items()) + ")"
+        for r in fx["regimes"]
+    ]
+    cons = []
+    for i, c in enumerate(fx["constraints"]):
+        fields = []
+        for k in ["bind", "relax"]:
+            o = c[k]
+            assert o["op"] in ("gt", "lt")
+            sign = 1 if o["op"] == "gt" else -1
+            fields.append(
+                f"{k[0]}={mat(sign * o['w'][None, :])},{k[0]}o={sign * o['offset']}"
+            )
+        cons.append(f"list(bit={1 << i}L,{','.join(fields)})")
+    path.with_suffix(
+        ".R"
+    ).write_text(f"""list(n={fx["n_vars"]},k={fx["n_shocks"]},T={fx["t_sim"]},length=171,H={fx["max_horizon"]},
+    p={mat(fx["p_ref"])},q={mat(fx["q_ref"])},regs=list({",".join(regs)}),cons=list({",".join(cons)}))""")
+    fx["shocks"].astype("<f8").tofile(path.with_suffix(".bin"))
+
+
+def timed(fn):
+    start = time.perf_counter()
+    while time.perf_counter() - start < 0.05:
+        fn()
+    fn()
+    samples = []
+    for _ in range(7):
+        start = time.perf_counter_ns()
         out = fn()
-    times = []
-    for _ in range(n_runs):
-        t0 = time.perf_counter()
-        out = fn()
-        times.append((time.perf_counter() - t0) * 1e3)
-    return statistics.median(times), min(times), out
+        samples.append((time.perf_counter_ns() - start) / 1e6)
+    return samples, out
 
 
-def get_cmd_out(cmd: list[str]) -> str:
-    try:
-        return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT).strip()
-    except Exception:
-        return "unknown"
+def run(*cmd):
+    return subprocess.check_output(cmd, text=True).strip()
 
 
-def main():
-    root = Path(__file__).resolve().parent.parent
-    bench_bin = root / "target" / "release" / "occbin-bench"
-    c_bin = root / "benchmarks" / "reference_c"
-    results_path = root / "benchmarks" / "results.json"
-    n_runs_fast = 11
-    n_runs_py = 7
+def path_result(path, fx):
+    count = fx["n_vars"] * fx["t_sim"]
+    return (
+        np.fromfile(path, "<f8", count=count).reshape(-1, fx["n_vars"]),
+        np.fromfile(path, "u1", offset=count * 8),
+    )
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp = Path(tmpdir)
-        # 1. Dump fixtures from Rust
-        subprocess.run([str(bench_bin), "--dump-fixtures", str(tmp)], check=True)
 
-        # 2. Run Rust in-process benchmark
-        rust_raw = subprocess.check_output([str(bench_bin), "--runs", str(n_runs_fast)], text=True)
-        rust_res = json.loads(rust_raw)
+def compare(a, b):
+    assert a.shape == b.shape
+    err = float(np.max(np.abs(a - b)))
+    assert err <= 1e-10, err
+    return err
 
-        # 3. Run Clang -O3 C benchmark on identical fixtures
-        c_raw = subprocess.check_output([str(c_bin), str(tmp), str(n_runs_fast)], text=True)
-        c_res = json.loads(c_raw)
 
-        # 4. Run Python/SciPy verification & benchmarks on identical fixtures
-        fixtures = {
-            "nk_zlb_sim_200q": load_fixture(tmp / "nk_zlb.json"),
-            "nk_collateral_zlb_sim_200q": load_fixture(tmp / "nk_collateral_zlb.json"),
-            "medium_scale_20var_sim_200q": load_fixture(tmp / "medium_scale_nk_dnwr_zlb.json"),
+def checksum(x):
+    flat = x.ravel()
+    return float(flat @ (1 + np.arange(flat.size) % 17 / 8))
+
+
+def record(samples, check, base, error):
+    assert len(samples) == 7 and min(samples) > 0 and abs(check - base) <= 1e-10, (
+        samples,
+        check,
+        base,
+    )
+    return {
+        "samples_ms": samples,
+        "median_ms": statistics.median(samples),
+        "checksum": check,
+        "checksum_error": abs(check - base),
+        "max_abs_error": error,
+    }
+
+
+def policy_check(ys, data):
+    import statsmodels.api as sm
+
+    fit = json.loads(run("target/release/occbin", "policy", "--input", DATA))
+    y = ys[1:, 2] * 100
+    x = np.column_stack([np.ones(len(y)), ys[:-1, 2] * 100, ys[1:, :2] * 100])
+    years = np.array([r["quarter"][:4] for r in data[1:]], int)
+    mod = sm.OLS(y, x).fit()
+    errors = {"coefficients": compare(np.array(fit["coefficients"]), mod.params)}
+    for name in ("HC0", "HC1", "HC2", "HC3", "HAC", "CRV1"):
+        settings = {
+            "HAC": {"maxlags": 4, "use_correction": False},
+            "CRV1": {"groups": years},
         }
+        bse = mod.get_robustcov_results(
+            cov_type="cluster" if name == "CRV1" else name, **settings.get(name, {})
+        ).bse
+        errors[name] = compare(np.array(fit["se"][name]), bse)
+    pinv = np.linalg.pinv(x)
+    v2, v3 = np.zeros(4), np.zeros(4)
+    for year in np.unique(years):
+        mask = years == year
+        p = pinv[:, mask]
+        vals, u = np.linalg.eigh(np.eye(mask.sum()) - x[mask] @ p)
+        v2 += (p @ u @ ((u.T @ mod.resid[mask]) / np.sqrt(vals))) ** 2
+        # Independent leave-one-year-out refits for the CRV3 check.
+        v3 += (np.linalg.lstsq(x[~mask], y[~mask], rcond=None)[0] - mod.params) ** 2
+    errors["CRV2"] = compare(np.array(fit["se"]["CRV2"]), np.sqrt(v2))
+    g = len(np.unique(years))
+    errors["CRV3"] = compare(np.array(fit["se"]["CRV3"]), np.sqrt(v3 * (g - 1) / g))
+    return {"fit": fit, "errors": errors, "statsmodels": sm.__version__}
 
-        lre_checks = {}
-        sim_results = {}
 
-        for key, fx in fixtures.items():
-            lre_checks[fx["name"]] = verify_lre_scipy(fx)
-
-            py_med, py_min, (py_states, py_reg, py_iters) = time_fn(
-                lambda fx=fx: simulate_occbin_py(fx), n_runs=n_runs_py, warmup=1
+def receipt(root):
+    has_r = shutil.which("Rscript")
+    host = {
+        "hardware": run("sysctl", "-n", "machdep.cpu.brand_string"),
+        "cores": int(run("sysctl", "-n", "hw.ncpu")),
+        "os": platform.platform(),
+        "rustc": run("rustc", "-V"),
+        "clang": run("clang", "--version").splitlines()[0],
+        "python": platform.python_version(),
+        "scipy": scipy.__version__,
+        "numpy": np.__version__,
+        "R": run("Rscript", "--version") if has_r else None,
+    }
+    digest = hashlib.sha256(DATA.read_bytes()).hexdigest()
+    assert digest in Path("data/MANIFEST.md").read_text()
+    data = list(csv.DictReader(DATA.open()))
+    assert len(data) == 171
+    ys = np.array(
+        [
+            [
+                float(r["x"]) / 100,
+                float(r["pi"]) / 100,
+                (float(r["FEDFUNDS"]) - 4) / 400,
+            ]
+            for r in data
+        ]
+    )
+    history = json.loads(run("target/release/occbin", "history", "--input", DATA))
+    assert history["unmatched"] == [] and history["max_reconstruction_error"] <= 1e-10
+    findings = {
+        "rows": len(data),
+        "at_or_below_025": sum(float(r["FEDFUNDS"]) <= 0.25 for r in data),
+        "pkf_spells": history["spells"],
+        "decomposition_error": history["max_reconstruction_error"],
+        "quarters": [],
+    }
+    for i, r in enumerate(data):
+        if r["quarter"] in ["2009Q2", "2020Q2", "2026Q3"]:
+            row = history["rows"][i]
+            findings["quarters"].append(
+                [
+                    r["quarter"],
+                    float(r["x"]),
+                    float(r["pi"]),
+                    float(r["FEDFUNDS"]),
+                    100 * row["state"][0],
+                    100 * row["output_parts"][2],
+                ]
             )
-            py_chk = state_checksum(py_states)
-            py_bind = int(np.sum(py_reg != 0))
-
-            r_w = rust_res["workloads"][key]
-            c_w = c_res["workloads"][key]
-
-            diff_sparse_dense = abs(r_w["checksum_sparse"] - r_w["checksum_dense"])
-            diff_rust_c = abs(r_w["checksum_dense"] - c_w["checksum"])
-            diff_rust_py = abs(r_w["checksum_sparse"] - py_chk)
-
-            assert diff_sparse_dense < 1e-11, f"{key}: sparse vs dense diff {diff_sparse_dense}"
-            assert diff_rust_c < 1e-10, f"{key}: rust vs C diff {diff_rust_c}"
-            assert diff_rust_py < 1e-10, f"{key}: rust vs Python diff {diff_rust_py}"
-            assert r_w["binding_periods"] == c_w["binding_periods"] == py_bind, (
-                f"{key}: binding periods mismatch {r_w['binding_periods']} vs {c_w['binding_periods']} vs {py_bind}"
-            )
-            assert r_w["total_iters"] == c_w["total_iters"] == py_iters, (
-                f"{key}: iteration count mismatch {r_w['total_iters']} vs {c_w['total_iters']} vs {py_iters}"
-            )
-
-            sim_results[key] = {
-                "model": fx["name"],
-                "n_vars": fx["n_vars"],
-                "n_shocks": fx["n_shocks"],
-                "n_constraints": fx["n_constraints"],
-                "t_sim": fx["t_sim"],
-                "max_horizon": fx["max_horizon"],
-                "binding_periods": py_bind,
-                "total_gv_iters": py_iters,
-                "rust_sparse_median_ms": round(r_w["rust_sparse_median_ms"], 4),
-                "rust_dense_median_ms": round(r_w["rust_dense_median_ms"], 4),
-                "c_o3_median_ms": round(c_w["c_median_ms"], 4),
-                "python_scipy_median_ms": round(py_med, 4),
-                "speedup_rust_sparse_vs_python": round(py_med / r_w["rust_sparse_median_ms"], 2),
-                "speedup_rust_dense_vs_python": round(py_med / r_w["rust_dense_median_ms"], 2),
-                "speedup_rust_sparse_vs_c_o3": round(c_w["c_median_ms"] / r_w["rust_sparse_median_ms"], 2),
-                "speedup_rust_dense_vs_c_o3": round(c_w["c_median_ms"] / r_w["rust_dense_median_ms"], 2),
-                "checksum_rust_sparse": r_w["checksum_sparse"],
-                "checksum_rust_dense": r_w["checksum_dense"],
-                "checksum_c_o3": c_w["checksum"],
-                "checksum_python_scipy": py_chk,
-                "max_checksum_diff_vs_c": diff_rust_c,
-                "max_checksum_diff_vs_python": diff_rust_py,
-            }
-
-        # 5. Inversion Filter & PKF/PKS parity + benchmark on nk_zlb (120 quarters)
-        fx_nk = load_fixture(tmp / "nk_zlb.json")
-        fx_nk_120 = dict(fx_nk)
-        fx_nk_120["t_sim"] = 120
-        fx_nk_120["shocks"] = fx_nk["shocks"][:120]
-        sim_states_120, _, _ = simulate_occbin_py(fx_nk_120)
-
-        sigma_eps = np.diag([0.01**2, 0.005**2, 0.005**2])
-
-        # Inversion filter: H selects [y(0), pi(1), r_not(3)]
-        H_inv = np.zeros((3, 6))
-        H_inv[0, 0] = 1.0
-        H_inv[1, 1] = 1.0
-        H_inv[2, 3] = 1.0
-        ys_inv = sim_states_120 @ H_inv.T
-
-        inv_py_med, inv_py_min, (inv_py_ll, inv_py_evals) = time_fn(
-            lambda: inversion_filter_py(fx_nk_120, ys_inv, H_inv, sigma_eps),
-            n_runs=n_runs_py,
-            warmup=1,
+    result = {
+        "host": host,
+        "data": {str(DATA): digest},
+        "findings": findings,
+        "runs": 7,
+        "warmups": "at least 50 ms then one full run",
+        "horizon": 32,
+        "flags": {"C": "-O3 -mcpu=native", "rust": "--release -C target-cpu=native"},
+        "workloads": {},
+    }
+    result["policy"] = policy_check(ys, data)
+    rust = json.loads(run("target/release/occbin-bench", root))
+    models = {key: load_fixture(root / (key + ".json")) for key in KEYS}
+    ys.astype("<f8").tofile(root / "ys.bin")
+    c = {}
+    for key, fx in models.items():
+        path = root / (key + ".json")
+        c[key] = list(
+            map(float, run("target/reference_c", path, root / (key + ".cout")).split())
         )
-        r_inv = rust_res["workloads"]["inversion_filter_nk_zlb_120q"]
-        inv_ll_diff = abs(r_inv["log_likelihood"] - inv_py_ll)
-        assert inv_ll_diff < 1e-8, f"Inversion filter loglik mismatch: {r_inv['log_likelihood']} vs {inv_py_ll}"
-
-        # PKF + PKS: H selects [y(0), pi(1), r(2)] with measurement error R
-        H_pkf = np.zeros((3, 6))
-        H_pkf[0, 0] = 1.0
-        H_pkf[1, 1] = 1.0
-        H_pkf[2, 2] = 1.0
-        R_meas = np.diag([1e-6, 1e-6, 1e-7])
-        ys_pkf = sim_states_120 @ H_pkf.T
-
-        pkf_py_med, pkf_py_min, (pkf_py_ll, pkf_py_res) = time_fn(
-            lambda: pkf_pks_py(fx_nk_120, ys_pkf, H_pkf, sigma_eps, R_meas),
-            n_runs=n_runs_py,
-            warmup=1,
+        r_fixture(path, fx)
+    if has_r:
+        print("Timing base R", flush=True)
+        r_lines = run(
+            "Rscript", "--vanilla", "benchmarks/reference.R", root
+        ).splitlines()
+    for i, (key, fx) in enumerate(models.items()):
+        print("Comparing", key, flush=True)
+        stats = rust[key]
+        x, g = path_result(root / (key + ".rust"), fx)
+        assert len(g) == fx["t_sim"] and np.count_nonzero(g) == stats["binding"]
+        base = checksum(x)
+        engines = {"rust": record(stats["samples"], base, base, 0)}
+        checks = {"clang": (c[key], path_result(root / (key + ".cout"), fx))}
+        if has_r:
+            checks["R"] = (
+                list(map(float, r_lines[i].split())),
+                path_result(root / (key + ".rout"), fx),
+            )
+        checks["python"] = timed(lambda fx=fx: simulate_occbin_py(fx))
+        for engine, (samples, (states, regimes, *_)) in checks.items():
+            assert np.array_equal(g, regimes), engine
+            engines[engine] = record(
+                samples, checksum(states), base, compare(x, states)
+            )
+        del stats["samples"]
+        stats["dense_median_ms"] = statistics.median(stats["dense_samples"])
+        if key == "stress":
+            stats["four_worker_median_ms"] = statistics.median(
+                stats["four_worker_samples"]
+            )
+            assert fx["t_sim"] == 102600
+        assert np.any(g)
+        result["workloads"][key] = dict(
+            **stats,
+            engines=engines,
+            lre=verify_lre_scipy(fx),
+            regime_counts=np.bincount(g, minlength=fx["n_regimes"]).tolist(),
+            fixture_sha256=hashlib.sha256(
+                (root / (key + ".json")).read_bytes()
+            ).hexdigest(),
         )
-        r_pkf = rust_res["workloads"]["pkf_pks_nk_zlb_120q"]
-        pkf_ll_diff = abs(r_pkf["log_likelihood"] - pkf_py_ll)
-        assert pkf_ll_diff < 1e-8, f"PKF loglik mismatch: {r_pkf['log_likelihood']} vs {pkf_py_ll}"
-        assert pkf_py_res < 1e-11 and r_pkf["max_transition_residual"] < 1e-11
-
-        filter_results = {
-            "inversion_filter_nk_zlb_120q": {
-                "model": "nk_zlb",
-                "t_obs": 120,
-                "max_horizon": 60,
-                "rust_median_ms": round(r_inv["rust_median_ms"], 4),
-                "python_scipy_median_ms": round(inv_py_med, 4),
-                "speedup_vs_python": round(inv_py_med / r_inv["rust_median_ms"], 2),
-                "log_likelihood_rust": r_inv["log_likelihood"],
-                "log_likelihood_python": inv_py_ll,
-                "log_likelihood_abs_diff": inv_ll_diff,
-                "total_regime_evals": r_inv["total_regime_evals"],
-            },
-            "pkf_pks_nk_zlb_120q": {
-                "model": "nk_zlb",
-                "t_obs": 120,
-                "max_horizon": 60,
-                "rust_median_ms": round(r_pkf["rust_median_ms"], 4),
-                "python_scipy_median_ms": round(pkf_py_med, 4),
-                "speedup_vs_python": round(pkf_py_med / r_pkf["rust_median_ms"], 2),
-                "log_likelihood_rust": r_pkf["log_likelihood"],
-                "log_likelihood_python": pkf_py_ll,
-                "log_likelihood_abs_diff": pkf_ll_diff,
-                "pks_max_transition_residual_rust": r_pkf["max_transition_residual"],
-                "pks_max_transition_residual_python": pkf_py_res,
-            },
-        }
-
-        cpu_brand = get_cmd_out(["sysctl", "-n", "machdep.cpu.brand_string"])
-        if cpu_brand == "unknown":
-            cpu_brand = platform.processor() or platform.machine()
-
-        payload = {
-            "host": {
-                "os": f"{platform.system()} {platform.release()}",
-                "arch": platform.machine(),
-                "cpu": cpu_brand,
-                "neon_enabled": rust_res["neon_enabled"],
-                "rustc": get_cmd_out(["rustc", "--version"]),
-                "clang": get_cmd_out(["clang", "--version"]).splitlines()[0],
-                "python": platform.python_version(),
-                "numpy": np.__version__,
-                "scipy": spla.__name__ and __import__("scipy").__version__,
-            },
-            "methodology": {
-                "rust_and_c_runs": n_runs_fast,
-                "python_runs": n_runs_py,
-                "warmup_runs_rust_and_c": 5,
-                "warmup_runs_python": 1,
-                "timing_mode": "in-process compute loop median (no CLI spawn overhead)",
-                "c_flags": "clang -O3 -mcpu=native",
-                "rust_profile": "opt-level=3, lto=fat, codegen-units=1",
-            },
-            "lre_verification": lre_checks,
-            "simulation_benchmarks": sim_results,
-            "filter_benchmarks": filter_results,
-        }
-
-        with open(results_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-
-        print("ALL NUMERICAL PARITY CHECKS PASSED (Rust SparseCols == Rust Dense == Clang -O3 C == Python/SciPy)")
-        for k, v in sim_results.items():
-            print(
-                f"  {k:30s}: Rust(sparse)={v['rust_sparse_median_ms']:7.3f}ms "
-                f"Rust(dense)={v['rust_dense_median_ms']:7.3f}ms "
-                f"C(-O3)={v['c_o3_median_ms']:7.3f}ms "
-                f"Py/SciPy={v['python_scipy_median_ms']:8.2f}ms | "
-                f"vs Py: {v['speedup_rust_sparse_vs_python']:6.1f}x | "
-                f"vs C: {v['speedup_rust_sparse_vs_c_o3']:5.2f}x (dense vs C: {v['speedup_rust_dense_vs_c_o3']:5.2f}x)"
+    h = np.eye(3, 6)
+    sig = np.diag([1e-4, 2.5e-5, 2.5e-5])
+    noise = np.diag([1e-6, 1e-6, 1e-7])
+    for key, fn in [
+        ("inversion", lambda: inversion_filter_py(models["nk"], ys, h, sig)),
+        ("pkf_pks", lambda: pkf_pks_py(models["nk"], ys, h, sig, noise)),
+    ]:
+        stats = rust[key]
+        base = stats.pop("checksum")
+        engines = {"rust": record(stats.pop("samples"), base, base, 0)}
+        samples, out = timed(fn)
+        err = abs(out[0] - base)
+        extra = {
+            "clang": (
+                list(
+                    map(
+                        float,
+                        run(
+                            "target/filter_c",
+                            root / "nk.json",
+                            root / "ys.bin",
+                            str(int(key == "pkf_pks")),
+                            root / (key + ".cout"),
+                        ).split(),
+                    )
+                ),
+                ".cout",
             )
-        for k, v in filter_results.items():
-            print(
-                f"  {k:30s}: Rust={v['rust_median_ms']:7.3f}ms "
-                f"Py/SciPy={v['python_scipy_median_ms']:8.2f}ms | "
-                f"vs Py: {v['speedup_vs_python']:6.1f}x | "
-                f"loglik diff={v['log_likelihood_abs_diff']:.2e}"
+        }
+        if has_r:
+            extra["R"] = (
+                list(map(float, r_lines[4 + int(key == "pkf_pks")].split())),
+                ".rout",
             )
+        for eng, (times, ext) in extra.items():
+            values = np.fromfile(root / (key + ext), "<f8")
+            diff = abs(values[0] - base)
+            if key == "pkf_pks":
+                diff = max(
+                    diff,
+                    compare(values[1:1027].reshape(-1, 6), np.array(stats["states"])),
+                    compare(values[1027:].reshape(-1, 3), np.array(stats["shocks"])),
+                )
+            engines[eng] = record(times, float(values[0]), base, float(diff))
+        if key == "pkf_pks":
+            assert max(stats["residual"], out[1]) <= 1e-10
+            err = max(
+                err,
+                compare(np.array(stats.pop("states")), out[2]),
+                compare(np.array(stats.pop("shocks")), out[3]),
+            )
+        engines["python"] = record(samples, out[0], base, err)
+        result["workloads"][key] = dict(**stats, engines=engines)
+    for row in result["workloads"].values():
+        for e in row["engines"].values():
+            e["speedup"] = e["median_ms"] / row["engines"]["rust"]["median_ms"]
+    return result
 
 
 if __name__ == "__main__":
-    main()
+    with tempfile.TemporaryDirectory() as tmp:
+        d = receipt(Path(tmp))
+    Path(sys.argv[1]).write_text(json.dumps(d, indent=2, allow_nan=False) + "\n")

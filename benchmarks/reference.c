@@ -2,9 +2,9 @@
  * Clang -O3 C reference implementation of the OccBin guess-and-verify
  * backward recursion & multi-period simulation kernel (Guerrieri & Iacoviello 2015).
  *
- * Uses column-major dense storage, zero-allocation hot loop, partial-pivoting LU,
+ * Uses column-major storage with exact structural column masks, zero-allocation hot loop, partial-pivoting LU,
  * warm-started regime shifting, and cycle-guarded curb_retrench — identical algorithm
- * to occbin-rs Dense mode for apples-to-apples performance & numerical parity verification.
+ * to occbin-rs SparseCols mode for apples-to-apples performance & numerical parity verification.
  */
 
 #include <ctype.h>
@@ -22,6 +22,24 @@
 #define MAX_H 128
 
 typedef struct {
+    int len, index[MAX_N];
+} Columns;
+
+static Columns active(const double *m,int n) {
+    Columns columns={0};
+    for(int j=0;j<n;j++){
+        for(int i=0;i<n;i++){
+            if(m[j*n+i]!=0.0){
+                columns.index[columns.len++]=j;
+                break;
+            }
+        }
+    }
+    return columns;
+}
+
+typedef struct {
+    Columns a_cols,c_cols;
     double a[MAX_N * MAX_N];     /* column-major */
     double b[MAX_N * MAX_N];     /* column-major */
     double c[MAX_N * MAX_N];     /* column-major */
@@ -42,6 +60,7 @@ typedef struct {
 } Constraint;
 
 typedef struct {
+    Columns p_cols;
     char name[64];
     int n_vars;
     int n_shocks;
@@ -143,6 +162,9 @@ static void load_fixture(const char *path, ModelFixture *m) {
 
     int n = m->n_vars;
     int k = m->n_shocks;
+    if(n<1 || n>MAX_N || k<1 || k>MAX_K || m->t_sim<1 || m->t_sim>500000 ||
+       m->max_horizon<1 || m->max_horizon>MAX_H || m->n_constraints<1 ||
+       m->n_constraints>MAX_C || m->n_regimes!=(1<<m->n_constraints)) exit(2);
     double tmp_nn[MAX_N * MAX_N];
     double tmp_nk[MAX_N * MAX_K];
 
@@ -189,16 +211,25 @@ static void load_fixture(const char *path, ModelFixture *m) {
         p = parse_cond(p, &m->constraints[c].relax, n);
     }
 
+    m->p_cols=active(m->p_ref,n);
+    for(int j=0;j<m->n_regimes;j++){
+        Regime *reg=&m->regimes[j];
+        reg->a_cols=active(reg->a,n);
+        reg->c_cols=active(reg->c,n);
+    }
     free(buf);
 }
 
 /* ---------------- Core Dense Column-Major Linear Algebra ---------------- */
 
-static inline void dgemm_add(double *restrict c, const double *restrict a, const double *restrict b, int n) {
-    for (int j = 0; j < n; j++) {
+static inline void dgemm_add(double *restrict c, const double *restrict a, const double *restrict b, int n,
+                             const Columns *ac, const Columns *bc) {
+    for (int u=0;u<bc->len;u++) {
+        int j=bc->index[u];
         double *cj = c + j * n;
         const double *bj = b + j * n;
-        for (int p = 0; p < n; p++) {
+        for (int l = 0; l < ac->len; l++) {
+            int p=ac->index[l];
             double bpj = bj[p];
             if (bpj != 0.0) {
                 const double *ap = a + p * n;
@@ -291,6 +322,7 @@ static inline void lu_solve_vec(const double *restrict lu, const int *restrict p
     }
 }
 
+#ifdef FILTER_ONLY
 static inline void lu_solve_mat(const double *restrict lu, const int *restrict piv, int n, int nrhs, double *restrict b) {
     for (int c = 0; c < nrhs; c++) {
         lu_solve_vec(lu, piv, n, b + c * n);
@@ -299,6 +331,7 @@ static inline void lu_solve_mat(const double *restrict lu, const int *restrict p
 
 /* ---------------- OccBin Core Solver ---------------- */
 
+#endif
 static inline uint64_t fnv1a(const uint8_t *buf, int len) {
     uint64_t h = 0xcbf29ce484222325ULL;
     for (int i = 0; i < len; i++) {
@@ -346,6 +379,15 @@ typedef struct {
     uint64_t visited[128];
 } Workspace;
 
+#ifndef FILTER_ONLY
+static inline void active_add(double *restrict y, const double *restrict a, const double *restrict x,
+                              int n,const Columns *cols) {
+    for(int j=0;j<cols->len;j++){
+        int p=cols->index[j];
+        for(int i=0;i<n;i++) y[i]+=a[p*n+i]*x[p];
+    }
+}
+
 static void simulate_c(
     const ModelFixture *m,
     Workspace *ws,
@@ -366,7 +408,8 @@ static void simulate_c(
 
     for (int t = 0; t < T; t++) {
         const double *eps1 = m->shocks + t * k;
-        if (t == 0) {
+        if (t % 171 == 0) {
+            memset(x_prev, 0, sizeof(double)*(size_t)n);
             memset(ws->r_guess, 0, (size_t)H);
         } else {
             memmove(ws->r_guess, ws->r_guess + 1, (size_t)(H - 1));
@@ -383,7 +426,7 @@ static void simulate_c(
                     break;
                 }
             }
-            if (t_last >= H) break;
+            if (t_last >= H) exit(4);
             if (n_vis < 128) ws->visited[n_vis++] = fnv1a(ws->r_guess, H);
 
             if (t_last == 0) {
@@ -394,11 +437,14 @@ static void simulate_c(
                     const Regime *reg = &m->regimes[ws->r_guess[tau]];
                     memcpy(ws->m_lu, reg->b, sizeof(double) * (size_t)(n * n));
                     const double *p_next = (tau + 1 == t_last) ? m->p_ref : ws->p_store[tau + 1];
-                    dgemm_add(ws->m_lu, reg->a, p_next, n);
-                    lu_factor(ws->m_lu, ws->piv, n);
+                    const Columns *pc = tau+1==t_last? &m->p_cols :
+                        &m->regimes[ws->r_guess[tau+1]].c_cols;
+                    dgemm_add(ws->m_lu, reg->a, p_next, n, &reg->a_cols,pc);
+                    if(lu_factor(ws->m_lu, ws->piv, n)) exit(5);
 
                     memcpy(ws->p_store[tau], reg->neg_c, sizeof(double) * (size_t)(n * n));
-                    lu_solve_mat(ws->m_lu, ws->piv, n, n, ws->p_store[tau]);
+                    for(int j=0;j<reg->c_cols.len;j++)
+                        lu_solve_vec(ws->m_lu, ws->piv, n, ws->p_store[tau]+n*reg->c_cols.index[j]);
 
                     for (int i = 0; i < n; i++) ws->rhs_d[i] = -reg->d[i];
                     if (tau + 1 < t_last) {
@@ -435,10 +481,10 @@ static void simulate_c(
                 const double *prev = ws->x_traj[tau - 1];
                 if (tau <= t_last) {
                     memcpy(cur, ws->d_store[tau - 1], sizeof(double) * (size_t)n);
-                    dgemv_add(cur, ws->p_store[tau - 1], prev, n, n);
+                    active_add(cur, ws->p_store[tau-1], prev, n, &m->regimes[ws->r_guess[tau-1]].c_cols);
                 } else {
                     memset(cur, 0, sizeof(double) * (size_t)n);
-                    dgemv_add(cur, m->p_ref, prev, n, n);
+                    active_add(cur, m->p_ref, prev, n, &m->p_cols);
                 }
                 if (tau == 1) {
                     for (int i = 0; i < n; i++) cur[i] += ws->shock_impact[i];
@@ -449,6 +495,7 @@ static void simulate_c(
             if (memcmp(ws->r_next, ws->r_guess, (size_t)H) == 0) {
                 break;
             }
+            if(iter==100) exit(6);
             uint64_t nh = fnv1a(ws->r_next, H);
             int seen = 0;
             for (int v = 0; v < n_vis; v++) {
@@ -488,86 +535,40 @@ static void simulate_c(
     *out_binding = bind_cnt;
 }
 
+#endif
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
 }
 
-static int cmp_double(const void *a, const void *b) {
-    double da = *(const double *)a;
-    double db = *(const double *)b;
-    return (da > db) - (da < db);
-}
 
-static double state_checksum(const double *states, int len) {
-    double s = 0.0;
-    for (int i = 0; i < len; i++) {
-        double w = 1.0 + (double)(i % 17) * 0.125;
-        s += states[i] * w;
-    }
-    return s;
-}
-
-static void run_bench_fixture(const char *fixture_path, const char *key, int n_runs, const char *comma) {
+#ifndef FILTER_ONLY
+int main(int argc, char **argv) {
+    if (argc!=3) return 1;
     ModelFixture m;
-    load_fixture(fixture_path, &m);
-    Workspace *ws = (Workspace *)calloc(1, sizeof(Workspace));
-    double *out_states = (double *)calloc((size_t)(m.t_sim * m.n_vars), sizeof(double));
-    uint8_t *out_regimes = (uint8_t *)calloc((size_t)m.t_sim, sizeof(uint8_t));
-
-    int iters = 0, bind_cnt = 0;
-    /* 5 warmup runs */
-    for (int w = 0; w < 5; w++) {
-        simulate_c(&m, ws, out_states, out_regimes, &iters, &bind_cnt);
+    load_fixture(argv[1], &m);
+    Workspace *ws = calloc(1, sizeof(Workspace));
+    size_t count=(size_t)m.t_sim*m.n_vars;
+    double *states=calloc(count,sizeof(double));
+    uint8_t *regimes=calloc((size_t)m.t_sim,1);
+    int iters, binding;
+    double warm=now_ms();
+    do {simulate_c(&m,ws,states,regimes,&iters,&binding);} while(now_ms()-warm<50);
+    for(int run=-1;run<7;run++){
+        double start=now_ms();
+        simulate_c(&m,ws,states,regimes,&iters,&binding);
+        double elapsed=now_ms()-start;
+        if(run>=0) printf("%.10g ",elapsed);
     }
-
-    double *runs = (double *)malloc((size_t)n_runs * sizeof(double));
-    for (int r = 0; r < n_runs; r++) {
-        double t0 = now_ms();
-        simulate_c(&m, ws, out_states, out_regimes, &iters, &bind_cnt);
-        runs[r] = now_ms() - t0;
-    }
-    qsort(runs, (size_t)n_runs, sizeof(double), cmp_double);
-    double med = (n_runs % 2 == 1) ? runs[n_runs / 2] : 0.5 * (runs[n_runs / 2 - 1] + runs[n_runs / 2]);
-    double min_ms = runs[0];
-    double chk = state_checksum(out_states, m.t_sim * m.n_vars);
-
-    printf("    \"%s\": {\n", key);
-    printf("      \"c_median_ms\": %.6f,\n", med);
-    printf("      \"c_min_ms\": %.6f,\n", min_ms);
-    printf("      \"checksum\": %.15e,\n", chk);
-    printf("      \"total_iters\": %d,\n", iters);
-    printf("      \"binding_periods\": %d\n", bind_cnt);
-    printf("    }%s\n", comma);
-
-    free(runs);
-    free(out_regimes);
-    free(out_states);
+    printf("\n");
+    FILE *fp=fopen(argv[2],"wb");
+    if(!fp || fwrite(states,sizeof(double),count,fp)!=count ||
+        fwrite(regimes,1,m.t_sim,fp)!=(size_t)m.t_sim || fclose(fp)) return 7;
+    free(states);
+    free(regimes);
     free(ws);
     free(m.shocks);
-}
-
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s <fixtures_dir> [n_runs]\n", argv[0]);
-        return 1;
-    }
-    const char *dir = argv[1];
-    int n_runs = (argc >= 3) ? atoi(argv[2]) : 11;
-
-    char p1[256], p2[256], p3[256];
-    snprintf(p1, sizeof(p1), "%s/nk_zlb.json", dir);
-    snprintf(p2, sizeof(p2), "%s/nk_collateral_zlb.json", dir);
-    snprintf(p3, sizeof(p3), "%s/medium_scale_nk_dnwr_zlb.json", dir);
-
-    printf("{\n");
-    printf("  \"n_runs\": %d,\n", n_runs);
-    printf("  \"workloads\": {\n");
-    run_bench_fixture(p1, "nk_zlb_sim_200q", n_runs, ",");
-    run_bench_fixture(p2, "nk_collateral_zlb_sim_200q", n_runs, ",");
-    run_bench_fixture(p3, "medium_scale_20var_sim_200q", n_runs, "");
-    printf("  }\n");
-    printf("}\n");
     return 0;
 }
+#endif

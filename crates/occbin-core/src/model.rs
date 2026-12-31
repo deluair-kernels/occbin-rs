@@ -116,13 +116,13 @@ impl LinearCondition {
     pub fn value(&self, x_curr: &[f64], x_lag: &[f64], eps: &[f64]) -> f64 {
         let mut v = self.offset;
         for &(i, w) in &self.curr_terms {
-            v += w * unsafe { *x_curr.get_unchecked(i) };
+            v += w * x_curr[i];
         }
         for &(i, w) in &self.lag_terms {
-            v += w * unsafe { *x_lag.get_unchecked(i) };
+            v += w * x_lag[i];
         }
         for &(i, w) in &self.shock_terms {
-            v += w * unsafe { *eps.get_unchecked(i) };
+            v += w * eps[i];
         }
         v
     }
@@ -207,7 +207,43 @@ impl OccBinModel {
             assert_eq!(reg.e.ncols, n_shocks, "Regime {} E ncols mismatch", idx);
         }
 
+        // The terminal rule is homogeneous in deviations from steady state.
         let r0 = &regimes[0];
+        if r0.d.iter().any(|&x| x != 0.) {
+            return Err(LreError::InvalidModel(
+                "center the reference regime before solving",
+            ));
+        }
+        for c in constraints.iter().flat_map(|c| [&c.bind, &c.relax]) {
+            if !c.offset.is_finite()
+                || !c.tol.is_finite()
+                || c.tol < 0.
+                || c.curr_terms
+                    .iter()
+                    .chain(&c.lag_terms)
+                    .any(|&(i, w)| i >= n_vars || !w.is_finite())
+                || c.shock_terms
+                    .iter()
+                    .any(|&(i, w)| i >= n_shocks || !w.is_finite())
+            {
+                return Err(LreError::InvalidModel(
+                    "invalid constraint index, coefficient or tolerance",
+                ));
+            }
+        }
+        for r in &regimes {
+            if r.a
+                .data
+                .iter()
+                .chain(&r.b.data)
+                .chain(&r.c.data)
+                .chain(&r.d)
+                .chain(&r.e.data)
+                .any(|v| !v.is_finite())
+            {
+                return Err(LreError::InvalidModel("nonfinite regime matrix"));
+            }
+        }
         let ref_solution = solve_lre(&r0.a, &r0.b, &r0.c, &r0.e, 100, 1e-13)?;
         let p_ref_active_cols = ref_solution.p.active_cols(0.0);
 
@@ -231,7 +267,13 @@ impl OccBinModel {
 
     /// Update regime bitmask at a single period given guessed `current_regime` and state `(x_t, x_{t-1}, eps_t)`.
     #[inline]
-    pub fn evaluate_regime(&self, current_regime: u8, x_curr: &[f64], x_lag: &[f64], eps: &[f64]) -> u8 {
+    pub fn evaluate_regime(
+        &self,
+        current_regime: u8,
+        x_curr: &[f64],
+        x_lag: &[f64],
+        eps: &[f64],
+    ) -> u8 {
         let mut next = current_regime;
         for (c_idx, constraint) in self.constraints.iter().enumerate() {
             let mask = 1u8 << c_idx;

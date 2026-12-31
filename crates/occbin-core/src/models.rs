@@ -211,9 +211,9 @@ pub fn nk_collateral_zlb() -> OccBinModel {
             // Relaxed: shadow multiplier lam_t = 0
             b.set(5, 5, 1.0);
         } else {
-            // Binding: b_t = m_bar * E_t[q_{t+1}] + 0.50 * h_t + m_ltv_t + b_cap_offset
+            // Binding: b_t = m_bar * q_t + 0.50 * h_t + m_ltv_t + b_cap_offset
             b.set(5, 4, 1.0);
-            a.set(5, 3, -m_bar);
+            b.set(5, 3, -m_bar);
             b.set(5, 2, -0.50);
             b.set(5, 11, -1.0);
             d[5] = -b_cap_offset;
@@ -305,7 +305,12 @@ pub fn nk_collateral_zlb() -> OccBinModel {
             "j_h".into(),
             "m_ltv".into(),
         ],
-        vec!["eps_d".into(), "eps_h".into(), "eps_m".into(), "eps_i".into()],
+        vec![
+            "eps_d".into(),
+            "eps_h".into(),
+            "eps_m".into(),
+            "eps_i".into(),
+        ],
         regimes,
         vec![c_zlb, c_coll],
     )

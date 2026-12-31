@@ -1,143 +1,677 @@
 {
   "host": {
-    "os": "Darwin 25.6.0",
-    "arch": "arm64",
-    "cpu": "Apple M4",
-    "neon_enabled": true,
+    "hardware": "Apple M4",
+    "cores": 10,
+    "os": "macOS-27.3.1-arm64-arm-64bit",
     "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
-    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
-    "python": "3.11.15",
-    "numpy": "2.4.2",
-    "scipy": "1.17.1"
+    "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "python": "3.12.13",
+    "scipy": "1.18.1",
+    "numpy": "2.6.0",
+    "R": "Rscript (R) version 4.6.2 (2026-10-29)"
   },
-  "methodology": {
-    "rust_and_c_runs": 11,
-    "python_runs": 7,
-    "warmup_runs_rust_and_c": 5,
-    "warmup_runs_python": 1,
-    "timing_mode": "in-process compute loop median (no CLI spawn overhead)",
-    "c_flags": "clang -O3 -mcpu=native",
-    "rust_profile": "opt-level=3, lto=fat, codegen-units=1"
+  "data": {
+    "data/us_nk_dsge.csv": "951a25cda54b7a5bf54f2d407bffd4f90b0b495268ad9687862fed376be9c6bb"
   },
-  "lre_verification": {
-    "nk_zlb": {
-      "res_p": 4.440892098500626e-16,
-      "res_q": 8.881784197001252e-16,
-      "rho_p": 0.85,
-      "rho_f": 0.8569770478822258
+  "findings": {
+    "rows": 171,
+    "at_or_below_025": 36,
+    "pkf_spells": [],
+    "decomposition_error": 7.112366251504909e-17,
+    "quarters": [
+      [
+        "2009Q2",
+        -2.778680328186327,
+        -0.765031719376091,
+        0.18,
+        -2.7784122739145993,
+        -5.500343028466911
+      ],
+      [
+        "2020Q2",
+        -8.93873837585413,
+        -0.997640696905442,
+        0.06,
+        -8.928307971753826,
+        -19.266402931528393
+      ],
+      [
+        "2026Q3",
+        -0.063263828985258,
+        -0.100905429491698,
+        3.67,
+        -0.06552940439020356,
+        -0.06219491197105979
+      ]
+    ]
+  },
+  "runs": 7,
+  "warmups": "at least 50 ms then one full run",
+  "horizon": 32,
+  "flags": {
+    "C": "-O3 -mcpu=native",
+    "rust": "--release -C target-cpu=native"
+  },
+  "workloads": {
+    "nk": {
+      "binding": 38,
+      "dense_max_error": 0.0,
+      "dense_samples": [
+        0.122708,
+        0.12279200000000001,
+        0.12275,
+        0.12266600000000001,
+        0.122708,
+        0.122667,
+        0.122583
+      ],
+      "iterations": 215,
+      "paths": 1,
+      "quarters": 171,
+      "dense_median_ms": 0.122708,
+      "engines": {
+        "rust": {
+          "samples_ms": [
+            0.079958,
+            0.079875,
+            0.08,
+            0.079792,
+            0.079792,
+            0.08,
+            0.079875
+          ],
+          "median_ms": 0.079875,
+          "checksum": -1.2326838064122985,
+          "checksum_error": 0.0,
+          "max_abs_error": 0,
+          "speedup": 1.0
+        },
+        "clang": {
+          "samples_ms": [
+            0.111000061,
+            0.118999958,
+            0.1180000305,
+            0.1180000305,
+            0.1180000305,
+            0.1200000048,
+            0.1180000305
+          ],
+          "median_ms": 0.1180000305,
+          "checksum": -1.2326838064122985,
+          "checksum_error": 0.0,
+          "max_abs_error": 0.0,
+          "speedup": 1.477308676056338
+        },
+        "R": {
+          "samples_ms": [
+            4.61506844,
+            4.98318672,
+            4.60195541,
+            4.6210289,
+            4.93001938,
+            4.61101532,
+            4.9431324
+          ],
+          "median_ms": 4.6210289,
+          "checksum": -1.2326838064122976,
+          "checksum_error": 8.881784197001252e-16,
+          "max_abs_error": 2.7755575615628914e-17,
+          "speedup": 57.853256964006256
+        },
+        "python": {
+          "samples_ms": [
+            7.162,
+            7.142042,
+            7.123666,
+            7.071667,
+            7.084875,
+            7.123625,
+            7.083459
+          ],
+          "median_ms": 7.123625,
+          "checksum": -1.2326838064122976,
+          "checksum_error": 8.881784197001252e-16,
+          "max_abs_error": 2.7755575615628914e-17,
+          "speedup": 89.18466353677621
+        }
+      },
+      "lre": {
+        "res_p": 4.440892098500626e-16,
+        "res_q": 8.881784197001252e-16,
+        "rho_p": 0.85,
+        "rho_f": 0.8569770478822258
+      },
+      "regime_counts": [
+        133,
+        38
+      ],
+      "fixture_sha256": "1870d1e3ea6d644a041bb39b4f077a87bcb39cfabe2133e515eda3b6cc3b9828"
     },
-    "nk_collateral_zlb": {
-      "res_p": 2.220446049250313e-16,
-      "res_q": 2.1337098754514727e-16,
-      "rho_p": 0.85,
-      "rho_f": 0.8954582251570506
+    "credit": {
+      "binding": 12,
+      "dense_max_error": 6.938893903907228e-18,
+      "dense_samples": [
+        0.299333,
+        0.29991700000000004,
+        0.299334,
+        0.298792,
+        0.29954200000000003,
+        0.300416,
+        0.3
+      ],
+      "iterations": 184,
+      "paths": 1,
+      "quarters": 171,
+      "dense_median_ms": 0.29954200000000003,
+      "engines": {
+        "rust": {
+          "samples_ms": [
+            0.111333,
+            0.110833,
+            0.111167,
+            0.11075,
+            0.111084,
+            0.110667,
+            0.110625
+          ],
+          "median_ms": 0.110833,
+          "checksum": -0.7299517031713176,
+          "checksum_error": 0.0,
+          "max_abs_error": 0,
+          "speedup": 1.0
+        },
+        "clang": {
+          "samples_ms": [
+            0.2189999819,
+            0.2209999561,
+            0.2210000753,
+            0.2200000286,
+            0.2199999094,
+            0.2200000286,
+            0.2179999352
+          ],
+          "median_ms": 0.2200000286,
+          "checksum": -0.7299517031713176,
+          "checksum_error": 0.0,
+          "max_abs_error": 3.469446951953614e-18,
+          "speedup": 1.9849686338906283
+        },
+        "R": {
+          "samples_ms": [
+            4.22382355,
+            4.22477722,
+            4.5208931,
+            4.21309471,
+            4.1987896,
+            4.52518463,
+            4.22382355
+          ],
+          "median_ms": 4.22382355,
+          "checksum": -0.7299517031713175,
+          "checksum_error": 1.1102230246251565e-16,
+          "max_abs_error": 1.3877787807814457e-17,
+          "speedup": 38.10980078135573
+        },
+        "python": {
+          "samples_ms": [
+            7.713917,
+            7.720708,
+            7.678083,
+            7.626375,
+            7.722209,
+            7.678541,
+            7.697041
+          ],
+          "median_ms": 7.697041,
+          "checksum": -0.7299517031713176,
+          "checksum_error": 0.0,
+          "max_abs_error": 1.3877787807814457e-17,
+          "speedup": 69.44719532991076
+        }
+      },
+      "lre": {
+        "res_p": 2.220446049250313e-16,
+        "res_q": 2.1337098754514727e-16,
+        "rho_p": 0.85,
+        "rho_f": 0.8954582251570503
+      },
+      "regime_counts": [
+        159,
+        10,
+        2,
+        0
+      ],
+      "fixture_sha256": "833bd664de52d60f9b37af7c14b6b0033183ca8ca2ce34884ec88ad96987f690"
     },
-    "medium_scale_nk_dnwr_zlb": {
-      "res_p": 8.881784197001252e-16,
-      "res_q": 8.881784197001252e-16,
-      "rho_p": 0.9623436136734043,
-      "rho_f": 0.9506854882965307
+    "wage": {
+      "binding": 34,
+      "dense_max_error": 1.3877787807814457e-17,
+      "dense_samples": [
+        1.016208,
+        1.021833,
+        1.018667,
+        1.0165840000000002,
+        1.018583,
+        1.015417,
+        1.018541
+      ],
+      "iterations": 210,
+      "paths": 1,
+      "quarters": 171,
+      "dense_median_ms": 1.018541,
+      "engines": {
+        "rust": {
+          "samples_ms": [
+            0.525292,
+            0.527958,
+            0.525125,
+            0.525667,
+            0.5275409999999999,
+            0.526042,
+            0.526875
+          ],
+          "median_ms": 0.526042,
+          "checksum": -1.3742062174965788,
+          "checksum_error": 0.0,
+          "max_abs_error": 0,
+          "speedup": 1.0
+        },
+        "clang": {
+          "samples_ms": [
+            0.8890000582,
+            0.8910000324,
+            0.8910000324,
+            0.8929998875,
+            0.8910000324,
+            0.8899999857,
+            0.8930000067
+          ],
+          "median_ms": 0.8910000324,
+          "checksum": -1.374206217496577,
+          "checksum_error": 1.7763568394002505e-15,
+          "max_abs_error": 9.020562075079397e-17,
+          "speedup": 1.6937811665228253
+        },
+        "R": {
+          "samples_ms": [
+            10.1349354,
+            9.39702988,
+            10.1091862,
+            18.0549622,
+            9.51504707,
+            10.2720261,
+            9.38487053
+          ],
+          "median_ms": 10.1091862,
+          "checksum": -1.3742062174965748,
+          "checksum_error": 3.9968028886505635e-15,
+          "max_abs_error": 9.71445146547012e-17,
+          "speedup": 19.21745069785302
+        },
+        "python": {
+          "samples_ms": [
+            13.294625,
+            13.268792,
+            13.320417,
+            13.236333,
+            13.302125,
+            13.254667,
+            13.245666
+          ],
+          "median_ms": 13.268792,
+          "checksum": -1.3742062174965768,
+          "checksum_error": 1.9984014443252818e-15,
+          "max_abs_error": 5.551115123125783e-17,
+          "speedup": 25.223826234407138
+        }
+      },
+      "lre": {
+        "res_p": 8.881784197001252e-16,
+        "res_q": 8.881784197001252e-16,
+        "rho_p": 0.9623436136734035,
+        "rho_f": 0.9506854882965299
+      },
+      "regime_counts": [
+        137,
+        0,
+        31,
+        3
+      ],
+      "fixture_sha256": "c2fb195cf5bbf331308f8d22c4f413ecb07e252eda23cac1e5b915290108398e"
+    },
+    "stress": {
+      "binding": 12908,
+      "dense_max_error": 2.7755575615628914e-17,
+      "dense_samples": [
+        63.476333,
+        63.579083999999995,
+        64.14370899999999,
+        64.287459,
+        64.288292,
+        64.278709,
+        64.27325
+      ],
+      "four_worker_samples": [
+        11.810915999999999,
+        11.597084,
+        11.693999999999999,
+        11.579417,
+        11.537375,
+        12.118959,
+        11.987792
+      ],
+      "iterations": 117461,
+      "paths": 600,
+      "quarters": 171,
+      "dense_median_ms": 64.27325,
+      "four_worker_median_ms": 11.693999999999999,
+      "engines": {
+        "rust": {
+          "samples_ms": [
+            40.646750000000004,
+            40.641792,
+            40.557583,
+            40.761916,
+            40.839958,
+            40.568708,
+            40.508292000000004
+          ],
+          "median_ms": 40.641792,
+          "checksum": -664.7671038378555,
+          "checksum_error": 0.0,
+          "max_abs_error": 0,
+          "speedup": 1.0
+        },
+        "clang": {
+          "samples_ms": [
+            57.17999995,
+            57.01799989,
+            57.66500008,
+            57.41500008,
+            57.11199999,
+            57.06900001,
+            57.74100006
+          ],
+          "median_ms": 57.17999995,
+          "checksum": -664.7671038378555,
+          "checksum_error": 0.0,
+          "max_abs_error": 0.0,
+          "speedup": 1.4069261500575565
+        },
+        "R": {
+          "samples_ms": [
+            2454.07915,
+            2443.4669,
+            2431.82492,
+            2458.0121,
+            2449.97716,
+            2450.65308,
+            2442.66987
+          ],
+          "median_ms": 2449.97716,
+          "checksum": -664.7671038378553,
+          "checksum_error": 2.2737367544323206e-13,
+          "max_abs_error": 5.551115123125783e-17,
+          "speedup": 60.28221294966521
+        },
+        "python": {
+          "samples_ms": [
+            3592.732292,
+            3576.688375,
+            3573.655584,
+            3566.560375,
+            3562.839875,
+            3564.997083,
+            3648.791125
+          ],
+          "median_ms": 3573.655584,
+          "checksum": -664.7671038378553,
+          "checksum_error": 2.2737367544323206e-13,
+          "max_abs_error": 5.551115123125783e-17,
+          "speedup": 87.93056132957916
+        }
+      },
+      "lre": {
+        "res_p": 4.440892098500626e-16,
+        "res_q": 8.881784197001252e-16,
+        "rho_p": 0.85,
+        "rho_f": 0.8569770478822258
+      },
+      "regime_counts": [
+        89692,
+        12908
+      ],
+      "fixture_sha256": "1479edd68514bd077889e56abbe68e261ec442f0473e6e67e88b0a0b10326c5b"
+    },
+    "inversion": {
+      "iterations": 176,
+      "engines": {
+        "rust": {
+          "samples_ms": [
+            0.075375,
+            0.074334,
+            0.074209,
+            0.07375000000000001,
+            0.074334,
+            0.074417,
+            0.074292
+          ],
+          "median_ms": 0.074334,
+          "checksum": 1808.3280570900208,
+          "checksum_error": 0.0,
+          "max_abs_error": 0,
+          "speedup": 1.0
+        },
+        "clang": {
+          "samples_ms": [
+            0.1770000458,
+            0.1770000458,
+            0.1769999266,
+            0.1770000458,
+            0.1769999266,
+            0.1770000458,
+            0.17900002
+          ],
+          "median_ms": 0.1770000458,
+          "checksum": 1808.3280570900208,
+          "checksum_error": 0.0,
+          "max_abs_error": 0.0,
+          "speedup": 2.381145179863858
+        },
+        "R": {
+          "samples_ms": [
+            5.87582588,
+            5.5911541,
+            5.8619976,
+            5.58996201,
+            5.84793091,
+            5.58614731,
+            5.83791733
+          ],
+          "median_ms": 5.83791733,
+          "checksum": 1808.3280570900208,
+          "checksum_error": 0.0,
+          "max_abs_error": 0.0,
+          "speedup": 78.5363000780262
+        },
+        "python": {
+          "samples_ms": [
+            6.268417,
+            6.301875,
+            6.308292,
+            6.319209,
+            6.275459,
+            6.275208,
+            6.262417
+          ],
+          "median_ms": 6.275459,
+          "checksum": 1808.3280570900208,
+          "checksum_error": 0.0,
+          "max_abs_error": 0.0,
+          "speedup": 84.42245809454623
+        }
+      }
+    },
+    "pkf_pks": {
+      "iterations": 176,
+      "residual": 6.938893903907228e-17,
+      "engines": {
+        "rust": {
+          "samples_ms": [
+            0.39391699999999996,
+            0.36645900000000003,
+            0.36374999999999996,
+            0.365,
+            0.36362500000000003,
+            0.362958,
+            0.358875
+          ],
+          "median_ms": 0.36374999999999996,
+          "checksum": 1807.492731144787,
+          "checksum_error": 0.0,
+          "max_abs_error": 0,
+          "speedup": 1.0
+        },
+        "clang": {
+          "samples_ms": [
+            0.4260001183,
+            0.4270000458,
+            0.4269999266,
+            0.42900002,
+            0.4279999733,
+            0.4279999733,
+            0.42900002
+          ],
+          "median_ms": 0.4279999733,
+          "checksum": 1807.4927311447864,
+          "checksum_error": 6.821210263296962e-13,
+          "max_abs_error": 6.821210263296962e-13,
+          "speedup": 1.1766322290034366
+        },
+        "R": {
+          "samples_ms": [
+            9.64617729,
+            9.67502594,
+            9.23585892,
+            9.58108902,
+            9.60803032,
+            9.66906548,
+            9.71388817
+          ],
+          "median_ms": 9.64617729,
+          "checksum": 1807.492731144787,
+          "checksum_error": 0.0,
+          "max_abs_error": 2.636779683484747e-16,
+          "speedup": 26.51870045360825
+        },
+        "python": {
+          "samples_ms": [
+            10.55025,
+            10.542416,
+            10.560084,
+            10.52675,
+            10.524584,
+            10.547333,
+            10.526375
+          ],
+          "median_ms": 10.542416,
+          "checksum": 1807.4927311447864,
+          "checksum_error": 6.821210263296962e-13,
+          "max_abs_error": 6.821210263296962e-13,
+          "speedup": 28.982586941580756
+        }
+      }
     }
   },
-  "simulation_benchmarks": {
-    "nk_zlb_sim_200q": {
-      "model": "nk_zlb",
-      "n_vars": 6,
-      "n_shocks": 3,
-      "n_constraints": 1,
-      "t_sim": 200,
-      "max_horizon": 60,
-      "binding_periods": 100,
-      "total_gv_iters": 321,
-      "rust_sparse_median_ms": 0.3735,
-      "rust_dense_median_ms": 0.4828,
-      "c_o3_median_ms": 0.569,
-      "python_scipy_median_ms": 27.0697,
-      "speedup_rust_sparse_vs_python": 72.47,
-      "speedup_rust_dense_vs_python": 56.06,
-      "speedup_rust_sparse_vs_c_o3": 1.52,
-      "speedup_rust_dense_vs_c_o3": 1.18,
-      "checksum_rust_sparse": -42.85500123317131,
-      "checksum_rust_dense": -42.85500123317131,
-      "checksum_c_o3": -42.85500123317131,
-      "checksum_python_scipy": -42.85500123317131,
-      "max_checksum_diff_vs_c": 0.0,
-      "max_checksum_diff_vs_python": 0.0
+  "policy": {
+    "fit": {
+      "clusters": 43,
+      "coefficients": [
+        -0.012976816105998315,
+        0.9556133500450212,
+        0.024951351237406594,
+        0.07645487764282669
+      ],
+      "draws": 999,
+      "lags": 4,
+      "max_leverage": 0.34756550188978885,
+      "n": 170,
+      "names": [
+        "constant",
+        "lag_rate",
+        "gap",
+        "inflation"
+      ],
+      "rank": 4,
+      "se": {
+        "CRV1": [
+          0.012839444451437382,
+          0.013223806736253634,
+          0.00947566880536656,
+          0.03585993082372472
+        ],
+        "CRV2": [
+          0.013012017220831774,
+          0.013970077973287615,
+          0.00972997180763181,
+          0.03871928090034009
+        ],
+        "CRV3": [
+          0.013332025078895986,
+          0.014982302566451392,
+          0.010092740673817603,
+          0.04257176940666148
+        ],
+        "HAC": [
+          0.013323862817374873,
+          0.01610766712877202,
+          0.010346446465399266,
+          0.03898600774789297
+        ],
+        "HC0": [
+          0.009353960018750036,
+          0.016797232191988563,
+          0.007654527461064415,
+          0.027852618446414207
+        ],
+        "HC1": [
+          0.009465987485164917,
+          0.01699840381999198,
+          0.007746201716283305,
+          0.02818619462926271
+        ],
+        "HC2": [
+          0.0094979487765555,
+          0.017203278814918285,
+          0.007804405792096508,
+          0.028674958899597508
+        ],
+        "HC3": [
+          0.009646216766484096,
+          0.017623007435350897,
+          0.007965040192586653,
+          0.02954947604137848
+        ],
+        "wild_cluster": [
+          0.012546965870295626,
+          0.013112567369646048,
+          0.009114455116677916,
+          0.035402120210605514
+        ]
+      },
+      "seed": 7
     },
-    "nk_collateral_zlb_sim_200q": {
-      "model": "nk_collateral_zlb",
-      "n_vars": 12,
-      "n_shocks": 4,
-      "n_constraints": 2,
-      "t_sim": 200,
-      "max_horizon": 60,
-      "binding_periods": 63,
-      "total_gv_iters": 738,
-      "rust_sparse_median_ms": 4.0937,
-      "rust_dense_median_ms": 5.321,
-      "c_o3_median_ms": 6.09,
-      "python_scipy_median_ms": 133.7918,
-      "speedup_rust_sparse_vs_python": 32.68,
-      "speedup_rust_dense_vs_python": 25.14,
-      "speedup_rust_sparse_vs_c_o3": 1.49,
-      "speedup_rust_dense_vs_c_o3": 1.14,
-      "checksum_rust_sparse": -76.92522855223335,
-      "checksum_rust_dense": -76.92522855223335,
-      "checksum_c_o3": -76.92522855223335,
-      "checksum_python_scipy": -76.92522855223339,
-      "max_checksum_diff_vs_c": 0.0,
-      "max_checksum_diff_vs_python": 4.263256414560601e-14
+    "errors": {
+      "coefficients": 9.992007221626409e-16,
+      "HC0": 3.469446951953614e-17,
+      "HC1": 2.42861286636753e-17,
+      "HC2": 3.122502256758253e-17,
+      "HC3": 4.163336342344337e-17,
+      "HAC": 1.1796119636642288e-16,
+      "CRV1": 7.632783294297951e-17,
+      "CRV2": 2.409253352375629e-13,
+      "CRV3": 6.2723437554979e-13
     },
-    "medium_scale_20var_sim_200q": {
-      "model": "medium_scale_nk_dnwr_zlb",
-      "n_vars": 20,
-      "n_shocks": 5,
-      "n_constraints": 2,
-      "t_sim": 200,
-      "max_horizon": 60,
-      "binding_periods": 187,
-      "total_gv_iters": 484,
-      "rust_sparse_median_ms": 12.2377,
-      "rust_dense_median_ms": 16.5713,
-      "c_o3_median_ms": 20.84,
-      "python_scipy_median_ms": 142.2642,
-      "speedup_rust_sparse_vs_python": 11.63,
-      "speedup_rust_dense_vs_python": 8.58,
-      "speedup_rust_sparse_vs_c_o3": 1.7,
-      "speedup_rust_dense_vs_c_o3": 1.26,
-      "checksum_rust_sparse": -118.644879718278,
-      "checksum_rust_dense": -118.644879718278,
-      "checksum_c_o3": -118.644879718278,
-      "checksum_python_scipy": -118.64487971827809,
-      "max_checksum_diff_vs_c": 0.0,
-      "max_checksum_diff_vs_python": 8.526512829121202e-14
-    }
-  },
-  "filter_benchmarks": {
-    "inversion_filter_nk_zlb_120q": {
-      "model": "nk_zlb",
-      "t_obs": 120,
-      "max_horizon": 60,
-      "rust_median_ms": 0.3237,
-      "python_scipy_median_ms": 27.956,
-      "speedup_vs_python": 86.36,
-      "log_likelihood_rust": 1141.974359174689,
-      "log_likelihood_python": 1141.9743591746894,
-      "log_likelihood_abs_diff": 4.547473508864641e-13,
-      "total_regime_evals": 215
-    },
-    "pkf_pks_nk_zlb_120q": {
-      "model": "nk_zlb",
-      "t_obs": 120,
-      "max_horizon": 60,
-      "rust_median_ms": 0.6621,
-      "python_scipy_median_ms": 28.3514,
-      "speedup_vs_python": 42.82,
-      "log_likelihood_rust": 1235.20630732078,
-      "log_likelihood_python": 1235.2063073207803,
-      "log_likelihood_abs_diff": 2.2737367544323206e-13,
-      "pks_max_transition_residual_rust": 4.663e-15,
-      "pks_max_transition_residual_python": 6.328271240363392e-15
-    }
+    "statsmodels": "0.15.0"
   }
 }

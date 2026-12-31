@@ -4,7 +4,8 @@
 use crate::linalg::{ColMat, Rng, cholesky_lower};
 use crate::model::OccBinModel;
 use crate::solver::{
-    ConstraintDuration, SolverOptions, simulate_piecewise,
+    ConstraintDuration, OccBinWorkspace, SolverOptions, simulate_piecewise,
+    simulate_piecewise_flat_into,
 };
 
 /// Result of a state-dependent nonlinear impulse response function computation.
@@ -58,7 +59,9 @@ pub fn compute_state_dependent_irf(
     shocked_shocks[0][shock_idx] += shock_size;
 
     let base_sim = simulate_piecewise(model, x0, &base_shocks, opts);
+    base_sim.check_convergence().expect("OccBin path failed");
     let shock_sim = simulate_piecewise(model, x0, &shocked_shocks, opts);
+    shock_sim.check_convergence().expect("OccBin path failed");
 
     let mut irf = Vec::with_capacity(horizon);
     let mut linear_irf = Vec::with_capacity(horizon);
@@ -100,7 +103,7 @@ pub struct GirfResult {
     pub n_draws: usize,
     /// Mean GIRF `E[x_{t+h} | x_0, eps_1 = delta] - E[x_{t+h} | x_0, eps_1 = 0]`.
     pub mean_irf: Vec<Vec<f64>>,
-    /// Standard error of the Monte Carlo GIRF estimate across draws.
+    /// Monte Carlo SE across independent pair means (NaN for one pair).
     pub std_err: Vec<Vec<f64>>,
     /// Binding probability at each horizon `t` for each constraint under the shocked path.
     pub shocked_bind_prob: Vec<Vec<f64>>,
@@ -131,70 +134,87 @@ pub fn compute_girf(
         cholesky_lower(sigma_eps).expect("sigma_eps must be positive definite for GIRF");
 
     let mut rng = Rng::seed_from_u64(seed);
-    let mut sum_irf = vec![vec![0.0; n]; horizon];
-    let mut sum_sq = vec![vec![0.0; n]; horizon];
+    assert!(horizon > 0);
+    let pairs = n_draws.div_ceil(2);
+    let actual_draws = pairs * 2;
+    let mut mean_irf = vec![vec![0.; n]; horizon];
+    let mut m2 = vec![vec![0.; n]; horizon];
     let mut shocked_bind_cnt = vec![vec![0usize; nc]; horizon];
     let mut base_bind_cnt = vec![vec![0usize; nc]; horizon];
+    let mut ws = OccBinWorkspace::new(model, opts.max_horizon);
+    let mut path = vec![0.; horizon * k];
+    let mut z = vec![0.; k];
+    let mut base = vec![0.; horizon * n];
+    let mut shocked = base.clone();
+    let mut pair = base.clone();
+    let mut g_base = vec![0; horizon];
+    let mut g_shocked = g_base.clone();
 
-    let pairs = (n_draws + 1) / 2;
-    let actual_draws = pairs * 2;
-    let mut z_draw = vec![0.0; k];
-
-    for _ in 0..pairs {
-        let mut fut_pos = vec![vec![0.0; k]; horizon];
-        let mut fut_neg = vec![vec![0.0; k]; horizon];
-        for t in 1..horizon {
-            for j in 0..k {
-                z_draw[j] = rng.next_normal();
+    for draw in 1..=pairs {
+        pair.fill(0.);
+        path.fill(0.);
+        for e in path.chunks_exact_mut(k).skip(1) {
+            for v in &mut z {
+                *v = rng.next_normal();
             }
-            let eps = chol_sigma.mul_vec(&z_draw);
-            for j in 0..k {
-                fut_pos[t][j] = eps[j];
-                fut_neg[t][j] = -eps[j];
+            crate::linalg::dgemv_add(e, &chol_sigma, &z);
+        }
+        for sign in [1., -1.] {
+            if sign < 0. {
+                for e in &mut path[k..] {
+                    *e = -*e;
+                }
+            }
+            path[shock_idx] = 0.;
+            simulate_piecewise_flat_into(
+                model,
+                &mut ws,
+                x0,
+                &path,
+                horizon,
+                opts,
+                &mut base,
+                &mut g_base,
+            );
+            path[shock_idx] = shock_size;
+            simulate_piecewise_flat_into(
+                model,
+                &mut ws,
+                x0,
+                &path,
+                horizon,
+                opts,
+                &mut shocked,
+                &mut g_shocked,
+            );
+            for i in 0..pair.len() {
+                pair[i] += 0.5 * (shocked[i] - base[i]);
+            }
+            for t in 0..horizon {
+                for c in 0..nc {
+                    let mask = 1 << c;
+                    shocked_bind_cnt[t][c] += usize::from(g_shocked[t] & mask != 0);
+                    base_bind_cnt[t][c] += usize::from(g_base[t] & mask != 0);
+                }
             }
         }
-
-        for future_shocks in [&fut_pos, &fut_neg] {
-            let res = compute_state_dependent_irf(
-                model,
-                x0,
-                shock_idx,
-                shock_size,
-                horizon,
-                Some(future_shocks),
-                opts,
-            );
-            for t in 0..horizon {
-                for i in 0..n {
-                    let v = res.irf[t][i];
-                    sum_irf[t][i] += v;
-                    sum_sq[t][i] += v * v;
-                }
-                for c in 0..nc {
-                    let mask = 1u8 << c;
-                    if (res.shocked_regimes[t] & mask) != 0 {
-                        shocked_bind_cnt[t][c] += 1;
-                    }
-                    if (res.baseline_regimes[t] & mask) != 0 {
-                        base_bind_cnt[t][c] += 1;
-                    }
-                }
+        for t in 0..horizon {
+            for i in 0..n {
+                let x = pair[t * n + i];
+                let delta = x - mean_irf[t][i];
+                mean_irf[t][i] += delta / draw as f64;
+                m2[t][i] += delta * (x - mean_irf[t][i]);
             }
         }
     }
-
-    let inv_m = 1.0 / (actual_draws as f64);
-    let mut mean_irf = vec![vec![0.0; n]; horizon];
-    let mut std_err = vec![vec![0.0; n]; horizon];
+    let inv_m = 1. / actual_draws as f64;
+    let mut std_err = vec![vec![0.; n]; horizon];
     let mut shocked_bind_prob = vec![vec![0.0; nc]; horizon];
     let mut baseline_bind_prob = vec![vec![0.0; nc]; horizon];
 
     for t in 0..horizon {
         for i in 0..n {
-            let m = sum_irf[t][i] * inv_m;
-            let var = ((sum_sq[t][i] * inv_m) - m * m).max(0.0);
-            mean_irf[t][i] = m;
-            std_err[t][i] = (var * inv_m).sqrt();
+            std_err[t][i] = (m2[t][i].max(0.) / pairs as f64 / (pairs - 1) as f64).sqrt();
         }
         for c in 0..nc {
             shocked_bind_prob[t][c] = shocked_bind_cnt[t][c] as f64 * inv_m;

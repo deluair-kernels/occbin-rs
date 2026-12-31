@@ -10,3 +10,7 @@ __pycache__/
 .last.md
 *.DONE
 benchmarks/reference_c
+
+*.log
+*.dta
+.ruff_cache/

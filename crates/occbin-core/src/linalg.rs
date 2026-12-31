@@ -16,7 +16,10 @@ pub enum LinAlgError {
 impl fmt::Display for LinAlgError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SingularMatrix { pivot_index, pivot_abs } => write!(
+            Self::SingularMatrix {
+                pivot_index,
+                pivot_abs,
+            } => write!(
                 f,
                 "singular or near-singular matrix at pivot {} (|piv| = {:e})",
                 pivot_index, pivot_abs
@@ -67,7 +70,11 @@ impl ColMat {
 
     /// Construct from row-major slice (`row_major[r * ncols + c]`).
     pub fn from_row_major(nrows: usize, ncols: usize, row_major: &[f64]) -> Self {
-        assert_eq!(row_major.len(), nrows * ncols, "row_major slice length mismatch");
+        assert_eq!(
+            row_major.len(),
+            nrows * ncols,
+            "row_major slice length mismatch"
+        );
         let mut m = Self::zeros(nrows, ncols);
         for r in 0..nrows {
             for c in 0..ncols {
@@ -79,7 +86,11 @@ impl ColMat {
 
     /// Construct directly from column-major slice.
     pub fn from_col_major(nrows: usize, ncols: usize, col_major: Vec<f64>) -> Self {
-        assert_eq!(col_major.len(), nrows * ncols, "col_major slice length mismatch");
+        assert_eq!(
+            col_major.len(),
+            nrows * ncols,
+            "col_major slice length mismatch"
+        );
         Self {
             nrows,
             ncols,
@@ -89,24 +100,20 @@ impl ColMat {
 
     #[inline]
     pub fn get(&self, r: usize, c: usize) -> f64 {
-        debug_assert!(r < self.nrows && c < self.ncols);
-        unsafe { *self.data.get_unchecked(c * self.nrows + r) }
+        assert!(r < self.nrows && c < self.ncols);
+        self.data[c * self.nrows + r]
     }
 
     #[inline]
     pub fn set(&mut self, r: usize, c: usize, val: f64) {
-        debug_assert!(r < self.nrows && c < self.ncols);
-        unsafe {
-            *self.data.get_unchecked_mut(c * self.nrows + r) = val;
-        }
+        assert!(r < self.nrows && c < self.ncols);
+        self.data[c * self.nrows + r] = val;
     }
 
     #[inline]
     pub fn add_assign_at(&mut self, r: usize, c: usize, val: f64) {
-        debug_assert!(r < self.nrows && c < self.ncols);
-        unsafe {
-            *self.data.get_unchecked_mut(c * self.nrows + r) += val;
-        }
+        assert!(r < self.nrows && c < self.ncols);
+        self.data[c * self.nrows + r] += val;
     }
 
     #[inline]
@@ -128,8 +135,8 @@ impl ColMat {
 
     #[inline]
     pub fn copy_from(&mut self, other: &ColMat) {
-        debug_assert_eq!(self.nrows, other.nrows);
-        debug_assert_eq!(self.ncols, other.ncols);
+        assert_eq!(self.nrows, other.nrows);
+        assert_eq!(self.ncols, other.ncols);
         self.data.copy_from_slice(&other.data);
     }
 
@@ -231,7 +238,7 @@ impl ColMat {
 /// Uses ARM64 NEON 4x-unrolled `vfmaq_f64` on `aarch64`.
 #[inline(always)]
 pub fn daxpy_inplace(y: &mut [f64], x: &[f64], a: f64) {
-    debug_assert_eq!(y.len(), x.len());
+    assert_eq!(y.len(), x.len());
     if a == 0.0 {
         return;
     }
@@ -287,7 +294,7 @@ unsafe fn daxpy_neon(y: *mut f64, x: *const f64, len: usize, a: f64) {
 /// Dot product `sum_i x[i] * y[i]` with ARM64 NEON acceleration.
 #[inline(always)]
 pub fn ddot(x: &[f64], y: &[f64]) -> f64 {
-    debug_assert_eq!(x.len(), y.len());
+    assert_eq!(x.len(), y.len());
     #[cfg(target_arch = "aarch64")]
     {
         return unsafe { ddot_neon(x.as_ptr(), y.as_ptr(), x.len()) };
@@ -340,15 +347,15 @@ pub fn dgemm_add(c: &mut ColMat, a: &ColMat, b: &ColMat) {
     let m = a.nrows;
     let k = a.ncols;
     let n = b.ncols;
-    debug_assert_eq!(c.nrows, m);
-    debug_assert_eq!(c.ncols, n);
-    debug_assert_eq!(b.nrows, k);
+    assert_eq!(c.nrows, m);
+    assert_eq!(c.ncols, n);
+    assert_eq!(b.nrows, k);
 
     for j in 0..n {
         let b_col = &b.data[j * k..(j + 1) * k];
         let c_col = &mut c.data[j * m..(j + 1) * m];
         for p in 0..k {
-            let bpj = unsafe { *b_col.get_unchecked(p) };
+            let bpj = b_col[p];
             if bpj != 0.0 {
                 let a_col = &a.data[p * m..(p + 1) * m];
                 daxpy_inplace(c_col, a_col, bpj);
@@ -369,14 +376,14 @@ pub fn dgemm_add_active(
 ) {
     let m = a.nrows;
     let k = a.ncols;
-    debug_assert_eq!(c.nrows, m);
-    debug_assert_eq!(b.nrows, k);
+    assert_eq!(c.nrows, m);
+    assert_eq!(b.nrows, k);
 
     for &j in b_active_cols {
         let b_col = &b.data[j * k..(j + 1) * k];
         let c_col = &mut c.data[j * m..(j + 1) * m];
         for &p in a_active_cols {
-            let bpj = unsafe { *b_col.get_unchecked(p) };
+            let bpj = b_col[p];
             if bpj != 0.0 {
                 let a_col = &a.data[p * m..(p + 1) * m];
                 daxpy_inplace(c_col, a_col, bpj);
@@ -410,10 +417,10 @@ pub fn dgemm_nt(a: &ColMat, b: &ColMat) -> ColMat {
 pub fn dgemv_add(y: &mut [f64], a: &ColMat, x: &[f64]) {
     let m = a.nrows;
     let k = a.ncols;
-    debug_assert_eq!(y.len(), m);
-    debug_assert_eq!(x.len(), k);
+    assert_eq!(y.len(), m);
+    assert_eq!(x.len(), k);
     for p in 0..k {
-        let xp = unsafe { *x.get_unchecked(p) };
+        let xp = x[p];
         if xp != 0.0 {
             let a_col = &a.data[p * m..(p + 1) * m];
             daxpy_inplace(y, a_col, xp);
@@ -421,13 +428,35 @@ pub fn dgemv_add(y: &mut [f64], a: &ColMat, x: &[f64]) {
     }
 }
 
+/// Accumulate narrow column blocks in registers instead of streaming y for each column.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn narrow_add<const N: usize>(y: &mut [f64], a: &ColMat, x: &[f64], cols: &[usize]) {
+    let mut acc: [f64; N] = y[..].try_into().unwrap();
+    for &p in cols {
+        let value = x[p];
+        let col = &a.data[p * N..(p + 1) * N];
+        for i in 0..N {
+            acc[i] = value.mul_add(col[i], acc[i]);
+        }
+    }
+    y.copy_from_slice(&acc);
+}
+
 /// `y += a * x` iterating only over `active_cols` of `a`.
 #[inline]
 pub fn dgemv_add_active(y: &mut [f64], a: &ColMat, x: &[f64], active_cols: &[usize]) {
     let m = a.nrows;
-    debug_assert_eq!(y.len(), m);
+    assert_eq!(y.len(), m);
+    #[cfg(target_arch = "aarch64")]
+    match m {
+        6 => return narrow_add::<6>(y, a, x, active_cols),
+        12 => return narrow_add::<12>(y, a, x, active_cols),
+        20 => return narrow_add::<20>(y, a, x, active_cols),
+        _ => {}
+    }
     for &p in active_cols {
-        let xp = unsafe { *x.get_unchecked(p) };
+        let xp = x[p];
         if xp != 0.0 {
             let a_col = &a.data[p * m..(p + 1) * m];
             daxpy_inplace(y, a_col, xp);
@@ -449,8 +478,8 @@ pub fn dgemv_add_active(y: &mut [f64], a: &ColMat, x: &[f64], active_cols: &[usi
 /// Returns `Ok(log_abs_det)` = `sum_k ln(|U[k,k]|)`.
 #[inline]
 pub fn lu_factor_inplace(a: &mut [f64], piv: &mut [usize], n: usize) -> Result<f64, LinAlgError> {
-    debug_assert_eq!(a.len(), n * n);
-    debug_assert_eq!(piv.len(), n);
+    assert_eq!(a.len(), n.checked_mul(n).unwrap());
+    assert_eq!(piv.len(), n);
     let mut log_abs_det = 0.0;
 
     for k in 0..n {
@@ -499,7 +528,7 @@ pub fn lu_factor_inplace(a: &mut [f64], piv: &mut [usize], n: usize) -> Result<f
             let l_col = &left[col_k_off + k + 1..col_k_off + n];
             for j_rel in 0..(n - k - 1) {
                 let col_j = &mut right[j_rel * n..(j_rel + 1) * n];
-                let u_kj = unsafe { *col_j.get_unchecked(k) };
+                let u_kj = col_j[k];
                 if u_kj != 0.0 {
                     daxpy_inplace(&mut col_j[k + 1..n], l_col, -u_kj);
                 }
@@ -513,13 +542,13 @@ pub fn lu_factor_inplace(a: &mut [f64], piv: &mut [usize], n: usize) -> Result<f
 /// Solve `M x = b` in-place using pre-factored `(lu, piv)` from `lu_factor_inplace`.
 #[inline]
 pub fn lu_solve_vec_inplace(lu: &[f64], piv: &[usize], n: usize, b: &mut [f64]) {
-    debug_assert_eq!(lu.len(), n * n);
-    debug_assert_eq!(piv.len(), n);
-    debug_assert_eq!(b.len(), n);
+    assert_eq!(lu.len(), n.checked_mul(n).unwrap());
+    assert_eq!(piv.len(), n);
+    assert_eq!(b.len(), n);
 
     // Apply row permutations
     for k in 0..n {
-        let p = unsafe { *piv.get_unchecked(k) };
+        let p = piv[k];
         if p != k {
             b.swap(k, p);
         }
@@ -527,7 +556,7 @@ pub fn lu_solve_vec_inplace(lu: &[f64], piv: &[usize], n: usize, b: &mut [f64]) 
 
     // Forward substitution: L y = P b (unit lower triangular, column-oriented AXPY)
     for k in 0..n {
-        let bk = unsafe { *b.get_unchecked(k) };
+        let bk = b[k];
         if bk != 0.0 && k + 1 < n {
             let l_col = &lu[k * n + k + 1..k * n + n];
             daxpy_inplace(&mut b[k + 1..n], l_col, -bk);
@@ -537,7 +566,7 @@ pub fn lu_solve_vec_inplace(lu: &[f64], piv: &[usize], n: usize, b: &mut [f64]) 
     // Backward substitution: U x = y (column-oriented AXPY)
     for k in (0..n).rev() {
         let diag = unsafe { *lu.get_unchecked(k * n + k) };
-        let xk = unsafe { *b.get_unchecked(k) } / diag;
+        let xk = b[k] / diag;
         unsafe {
             *b.get_unchecked_mut(k) = xk;
         }
@@ -552,14 +581,16 @@ pub fn lu_solve_vec_inplace(lu: &[f64], piv: &[usize], n: usize, b: &mut [f64]) 
 /// Processes 4 RHS columns at a time when possible to reuse `LU` values in registers.
 #[inline]
 pub fn lu_solve_mat_inplace(lu: &[f64], piv: &[usize], n: usize, nrhs: usize, b: &mut [f64]) {
-    debug_assert_eq!(b.len(), n * nrhs);
+    assert_eq!(b.len(), n.checked_mul(nrhs).unwrap());
+    assert_eq!(lu.len(), n.checked_mul(n).unwrap());
+    assert_eq!(piv.len(), n);
     let mut col = 0;
     while col + 4 <= nrhs {
         let base = col * n;
         let b4 = &mut b[base..base + 4 * n];
         // Apply row permutations to all 4 columns
         for k in 0..n {
-            let p = unsafe { *piv.get_unchecked(k) };
+            let p = piv[k];
             if p != k {
                 b4.swap(k, p);
                 b4.swap(n + k, n + p);
@@ -574,10 +605,10 @@ pub fn lu_solve_mat_inplace(lu: &[f64], piv: &[usize], n: usize, nrhs: usize, b:
                 let (c0, rest) = b4.split_at_mut(n);
                 let (c1, rest) = rest.split_at_mut(n);
                 let (c2, c3) = rest.split_at_mut(n);
-                let v0 = unsafe { *c0.get_unchecked(k) };
-                let v1 = unsafe { *c1.get_unchecked(k) };
-                let v2 = unsafe { *c2.get_unchecked(k) };
-                let v3 = unsafe { *c3.get_unchecked(k) };
+                let v0 = c0[k];
+                let v1 = c1[k];
+                let v2 = c2[k];
+                let v3 = c3[k];
                 if v0 != 0.0 {
                     daxpy_inplace(&mut c0[k + 1..n], l_col, -v0);
                 }
@@ -598,10 +629,10 @@ pub fn lu_solve_mat_inplace(lu: &[f64], piv: &[usize], n: usize, nrhs: usize, b:
             let (c0, rest) = b4.split_at_mut(n);
             let (c1, rest) = rest.split_at_mut(n);
             let (c2, c3) = rest.split_at_mut(n);
-            let x0 = unsafe { *c0.get_unchecked(k) } * inv_diag;
-            let x1 = unsafe { *c1.get_unchecked(k) } * inv_diag;
-            let x2 = unsafe { *c2.get_unchecked(k) } * inv_diag;
-            let x3 = unsafe { *c3.get_unchecked(k) } * inv_diag;
+            let x0 = c0[k] * inv_diag;
+            let x1 = c1[k] * inv_diag;
+            let x2 = c2[k] * inv_diag;
+            let x3 = c3[k] * inv_diag;
             unsafe {
                 *c0.get_unchecked_mut(k) = x0;
                 *c1.get_unchecked_mut(k) = x1;
@@ -683,7 +714,10 @@ pub fn cholesky_lower(a: &ColMat) -> Result<(ColMat, f64), LinAlgError> {
             sum -= ljk * ljk;
         }
         if sum <= 0.0 || !sum.is_finite() {
-            return Err(LinAlgError::NotPositiveDefinite { index: j, value: sum });
+            return Err(LinAlgError::NotPositiveDefinite {
+                index: j,
+                value: sum,
+            });
         }
         let diag = sum.sqrt();
         l.set(j, j, diag);
@@ -704,8 +738,14 @@ pub fn cholesky_lower(a: &ColMat) -> Result<(ColMat, f64), LinAlgError> {
 
 /// Solve `L L^T x = b` given lower Cholesky factor `L`.
 pub fn cholesky_solve_vec(l: &ColMat, b: &[f64]) -> Vec<f64> {
-    let n = l.nrows;
     let mut x = b.to_vec();
+    cholesky_solve_into(l, &mut x);
+    x
+}
+
+pub fn cholesky_solve_into(l: &ColMat, x: &mut [f64]) {
+    let n = l.nrows;
+    assert_eq!(n, x.len());
     // Forward substitution: L y = b
     for j in 0..n {
         x[j] /= l.get(j, j);
@@ -723,39 +763,21 @@ pub fn cholesky_solve_vec(l: &ColMat, b: &[f64]) -> Vec<f64> {
         }
         x[i] = s / l.get(i, i);
     }
-    x
 }
 
 /// Solve `L L^T X = B` given lower Cholesky factor `L`.
 pub fn cholesky_solve_mat(l: &ColMat, b: &ColMat) -> ColMat {
-    let mut out = ColMat::zeros(b.nrows, b.ncols);
+    let mut out = b.clone();
     for c in 0..b.ncols {
-        let sol = cholesky_solve_vec(l, b.col(c));
-        out.col_mut(c).copy_from_slice(&sol);
+        cholesky_solve_into(l, out.col_mut(c));
     }
     out
 }
 
-/// Compute `A^{-1}` and `log det(A)` for symmetric positive-definite `A`,
-/// with escalating tiny diagonal ridge fallback if `A` is numerically semi-definite.
+/// Compute `A^{-1}` and `log det(A)` for symmetric positive-definite `A`. No implicit ridge.
 pub fn spd_inv_and_logdet(a: &ColMat) -> Result<(ColMat, f64), LinAlgError> {
-    let n = a.nrows;
-    if let Ok((l, log_det)) = cholesky_lower(a) {
-        let inv = cholesky_solve_mat(&l, &ColMat::identity(n));
-        return Ok((inv, log_det));
-    }
-    let scale = a.max_abs().max(1.0);
-    for &eps in &[1e-12, 1e-10, 1e-8] {
-        let mut reg = a.clone();
-        for i in 0..n {
-            reg.add_assign_at(i, i, eps * scale);
-        }
-        if let Ok((l, log_det)) = cholesky_lower(&reg) {
-            let inv = cholesky_solve_mat(&l, &ColMat::identity(n));
-            return Ok((inv, log_det));
-        }
-    }
-    Err(LinAlgError::NotPositiveDefinite { index: 0, value: 0.0 })
+    let (l, log_det) = cholesky_lower(a)?;
+    Ok((cholesky_solve_mat(&l, &ColMat::identity(a.nrows)), log_det))
 }
 
 // ============================================================================
@@ -764,7 +786,12 @@ pub fn spd_inv_and_logdet(a: &ColMat) -> Result<(ColMat, f64), LinAlgError> {
 
 /// Solve discrete Lyapunov equation `X = P X P^T + Q` via Smith's doubling algorithm.
 /// Requires `P` to be stable (`rho(P) < 1`). Converges quadratically in ~8-15 iterations.
-pub fn solve_discrete_lyapunov(p: &ColMat, q: &ColMat, max_iter: usize, tol: f64) -> Result<ColMat, LinAlgError> {
+pub fn solve_discrete_lyapunov(
+    p: &ColMat,
+    q: &ColMat,
+    max_iter: usize,
+    tol: f64,
+) -> Result<ColMat, LinAlgError> {
     assert_eq!(p.nrows, p.ncols);
     assert_eq!(q.nrows, p.nrows);
     assert_eq!(q.ncols, p.nrows);
@@ -934,7 +961,10 @@ pub fn real_eigenvalues(a: &ColMat) -> Result<Vec<Complex64>, LinAlgError> {
         let x = h[idx(en, en)];
         if l == en {
             // One real eigenvalue converged
-            eigs.push(Complex64 { re: x + t_shift, im: 0.0 });
+            eigs.push(Complex64 {
+                re: x + t_shift,
+                im: 0.0,
+            });
             nn -= 1;
             iter_since_deflate = 0;
         } else {
@@ -953,7 +983,11 @@ pub fn real_eigenvalues(a: &ColMat) -> Result<Vec<Complex64>, LinAlgError> {
                         im: 0.0,
                     });
                     eigs.push(Complex64 {
-                        re: if z != 0.0 { x_shifted - w / z } else { x_shifted + z },
+                        re: if z != 0.0 {
+                            x_shifted - w / z
+                        } else {
+                            x_shifted + z
+                        },
                         im: 0.0,
                     });
                 } else {
@@ -1007,9 +1041,7 @@ pub fn real_eigenvalues(a: &ColMat) -> Result<Vec<Complex64>, LinAlgError> {
                     }
                     let lhs = h[idx(m, m - 1)].abs() * (q_val.abs() + r_val.abs());
                     let rhs = p_val.abs()
-                        * (h[idx(m - 1, m - 1)].abs()
-                            + zz.abs()
-                            + h[idx(m + 1, m + 1)].abs());
+                        * (h[idx(m - 1, m - 1)].abs() + zz.abs() + h[idx(m + 1, m + 1)].abs());
                     if lhs <= eps * rhs {
                         break;
                     }
@@ -1044,9 +1076,14 @@ pub fn real_eigenvalues(a: &ColMat) -> Result<Vec<Complex64>, LinAlgError> {
                     }
                     if s != 0.0 {
                         if k != m {
-                            h[idx(k, k - 1)] = -s * (h[idx(k, k - 1)].abs()
-                                + h[idx(k + 1, k - 1)].abs()
-                                + if notlast { h[idx(k + 2, k - 1)].abs() } else { 0.0 });
+                            h[idx(k, k - 1)] = -s
+                                * (h[idx(k, k - 1)].abs()
+                                    + h[idx(k + 1, k - 1)].abs()
+                                    + if notlast {
+                                        h[idx(k + 2, k - 1)].abs()
+                                    } else {
+                                        0.0
+                                    });
                         } else if l != m {
                             h[idx(k, k - 1)] = -h[idx(k, k - 1)];
                         }

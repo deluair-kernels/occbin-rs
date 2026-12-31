@@ -142,6 +142,7 @@ pub fn shock_decomposition_counterfactual(
     let k = model.n_shocks;
 
     let base_sim = simulate_piecewise(model, x0, shocks, opts);
+    base_sim.check_convergence().expect("OccBin path failed");
     let baseline_binding_periods = base_sim.regimes.iter().filter(|&&r| r != 0).count();
 
     let mut obc_wedge = Vec::with_capacity(t_len);
@@ -155,6 +156,7 @@ pub fn shock_decomposition_counterfactual(
     // Zero-shock baseline for standalone comparisons
     let zero_shocks = vec![vec![0.0; k]; t_len];
     let zero_sim = simulate_piecewise(model, x0, &zero_shocks, opts);
+    zero_sim.check_convergence().expect("OccBin path failed");
 
     let mut leave_one_out = Vec::with_capacity(k);
     let mut standalone = Vec::with_capacity(k);
@@ -167,6 +169,7 @@ pub fn shock_decomposition_counterfactual(
             loo_shocks[t][j] = 0.0;
         }
         let loo_sim = simulate_piecewise(model, x0, &loo_shocks, opts);
+        loo_sim.check_convergence().expect("OccBin path failed");
         leave_one_out_binding_periods.push(loo_sim.regimes.iter().filter(|&&r| r != 0).count());
 
         let mut loo_contrib = Vec::with_capacity(t_len);
@@ -185,6 +188,7 @@ pub fn shock_decomposition_counterfactual(
             only_shocks[t][j] = shocks[t][j];
         }
         let only_sim = simulate_piecewise(model, x0, &only_shocks, opts);
+        only_sim.check_convergence().expect("OccBin path failed");
         let mut only_contrib = Vec::with_capacity(t_len);
         for t in 0..t_len {
             only_contrib.push(

@@ -4,6 +4,7 @@
 //! and Historical Shock Decomposition in pure Rust with ARM64 NEON acceleration.
 
 pub mod decomp;
+pub mod empirical;
 pub mod filter;
 pub mod irf;
 pub mod linalg;
@@ -28,8 +29,9 @@ pub use model::{Constraint, Inequality, LinearCondition, OccBinModel, RegimeMatr
 pub use solver::{
     ConstraintDuration, ConvergenceStatus, OccBinWorkspace, PeriodDecisionRule, RealizedSpell,
     SimulationResult, SingleSolveResult, SolverKernelMode, SolverOptions,
-    compute_period1_decision_rule, simulate_piecewise, simulate_piecewise_flat_into,
-    solve_period_in_place, solve_period_zero_alloc, solve_single_period,
+    compute_period1_decision_rule, simulate_batch_into, simulate_piecewise,
+    simulate_piecewise_flat_into, solve_period_in_place, solve_period_zero_alloc,
+    solve_single_period, try_simulate_piecewise_flat_into,
 };
 
 #[cfg(test)]
@@ -131,10 +133,16 @@ mod tests {
         // Positive shock never binds ZLB => piecewise == linear
         assert!(irf_pos.shocked_regimes.iter().all(|&r| r == 0));
         let pos_wedge = irf_pos.obc_wedge[0][0].abs();
-        assert!(pos_wedge < 1e-13, "positive shock should have zero OBC wedge");
+        assert!(
+            pos_wedge < 1e-13,
+            "positive shock should have zero OBC wedge"
+        );
 
         // Negative shock binds ZLB for multiple quarters and deepens output drop (deflationary spiral)
-        assert_eq!(irf_neg.shocked_regimes[0], 1, "negative shock must bind ZLB at t=0");
+        assert_eq!(
+            irf_neg.shocked_regimes[0], 1,
+            "negative shock must bind ZLB at t=0"
+        );
         assert!(
             irf_neg.shocked_expected_durations[0][0].total_periods >= 3,
             "expected ZLB duration should be >= 3 quarters, got {}",
@@ -170,7 +178,11 @@ mod tests {
 
         // Scenario B: large negative demand shock + positive LTV headroom -> ZLB only (regime 1)
         let s1 = solve_single_period(&m, &x0, &[-0.06, 0.0, 0.10, 0.0], None, &opts);
-        assert_eq!(s1.regime1, 1, "expected ZLB only (regime 1), got {}", s1.regime1);
+        assert_eq!(
+            s1.regime1, 1,
+            "expected ZLB only (regime 1), got {}",
+            s1.regime1
+        );
 
         // Scenario C: large negative LTV/collateral shock with mild positive demand -> Collateral only (regime 2)
         let s2 = solve_single_period(&m, &x0, &[0.03, 0.0, -0.08, 0.0], None, &opts);
@@ -238,7 +250,10 @@ mod tests {
         let inv_opts = InversionFilterOptions::default();
         let inv_res = inversion_filter(&m, &obs_spec, &ys, &x0, &inv_opts).unwrap();
 
-        assert_eq!(inv_res.regimes, sim.regimes, "Inversion filter must recover exact ZLB regimes");
+        assert_eq!(
+            inv_res.regimes, sim.regimes,
+            "Inversion filter must recover exact ZLB regimes"
+        );
         let mut max_shock_err = 0.0_f64;
         let mut max_state_err = 0.0_f64;
         for t in 0..30 {
@@ -246,11 +261,20 @@ mod tests {
                 max_shock_err = max_shock_err.max((inv_res.shocks[t][j] - true_shocks[t][j]).abs());
             }
             for i in 0..m.n_vars {
-                max_state_err = max_state_err.max((inv_res.states[t][i] - sim.piecewise[t][i]).abs());
+                max_state_err =
+                    max_state_err.max((inv_res.states[t][i] - sim.piecewise[t][i]).abs());
             }
         }
-        assert!(max_shock_err < 1e-11, "shock recovery error = {:e}", max_shock_err);
-        assert!(max_state_err < 1e-11, "state recovery error = {:e}", max_state_err);
+        assert!(
+            max_shock_err < 1e-11,
+            "shock recovery error = {:e}",
+            max_shock_err
+        );
+        assert!(
+            max_state_err < 1e-11,
+            "state recovery error = {:e}",
+            max_state_err
+        );
 
         // 2. Verify PKF with zero init_cov & zero R reproduces Inversion Filter log-likelihood identically!
         let pkf_opts = PkfOptions {
@@ -366,7 +390,17 @@ mod tests {
         sig.set(0, 0, 0.004_f64.powi(2));
         sig.set(1, 1, 0.002_f64.powi(2));
         sig.set(2, 2, 0.002_f64.powi(2));
-        let girf = compute_girf(&m, &x0, 0, -0.025, &sig, 12, 20, 99, &SolverOptions::default());
+        let girf = compute_girf(
+            &m,
+            &x0,
+            0,
+            -0.025,
+            &sig,
+            12,
+            20,
+            99,
+            &SolverOptions::default(),
+        );
         assert_eq!(girf.n_draws, 20);
         assert!(girf.shocked_bind_prob[0][0] > 0.9);
         assert!(girf.mean_irf[0][0] < 0.0);
@@ -375,11 +409,7 @@ mod tests {
     #[test]
     fn test_cholesky_and_eigenvalues_known_matrix() {
         // 3x3 matrix with known eigenvalues 3, 1 +/- 2i (max |lambda| = 3)
-        let a = ColMat::from_row_major(
-            3,
-            3,
-            &[3.0, 0.0, 0.0, 0.0, 1.0, -2.0, 0.0, 2.0, 1.0],
-        );
+        let a = ColMat::from_row_major(3, 3, &[3.0, 0.0, 0.0, 0.0, 1.0, -2.0, 0.0, 2.0, 1.0]);
         let rho = spectral_radius(&a).unwrap();
         assert!((rho - 3.0).abs() < 1e-12);
 

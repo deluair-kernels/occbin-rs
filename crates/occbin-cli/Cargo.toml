@@ -9,6 +9,7 @@ description = "CLI and in-process benchmark runner for occbin-rs."
 
 [dependencies]
 occbin-core = { path = "../occbin-core" }
+serde_json = "1"
 
 [[bin]]
 name = "occbin"

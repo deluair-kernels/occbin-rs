@@ -3,8 +3,8 @@
 //! (Giovannini, Pfeiffer & Ratto 2021; Dynare `occbin_filter`).
 
 use crate::linalg::{
-    ColMat, LinAlgError, cholesky_lower, cholesky_solve_vec, ddot, dgemm_nt, dgemv_add,
-    lu_factor_inplace, lu_solve_vec_inplace, solve_discrete_lyapunov, spd_inv_and_logdet,
+    ColMat, LinAlgError, cholesky_lower, cholesky_solve_into, ddot, dgemm_nt, dgemv_add,
+    lu_factor_inplace, lu_solve_vec_inplace, solve_discrete_lyapunov,
 };
 use crate::model::OccBinModel;
 use crate::solver::{
@@ -47,6 +47,7 @@ impl ObservationSpec {
 
 #[derive(Debug, Clone)]
 pub enum FilterError {
+    OffSupport { period: usize },
     LinAlg(LinAlgError),
     InvalidDimension(&'static str),
     InversionFailed { period: usize, reason: &'static str },
@@ -56,13 +57,24 @@ pub enum FilterError {
 impl fmt::Display for FilterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::OffSupport { period } => {
+                write!(f, "inconsistent redundant observations at period {period}")
+            }
             Self::LinAlg(e) => write!(f, "filter linear algebra error: {}", e),
             Self::InvalidDimension(msg) => write!(f, "invalid filter dimension: {}", msg),
             Self::InversionFailed { period, reason } => {
-                write!(f, "inversion filter failed at period {}: {}", period, reason)
+                write!(
+                    f,
+                    "inversion filter failed at period {}: {}",
+                    period, reason
+                )
             }
             Self::PkfRegimeDidNotConverge { period } => {
-                write!(f, "PKF regime fixed point did not converge at period {}", period)
+                write!(
+                    f,
+                    "PKF regime fixed point did not converge at period {}",
+                    period
+                )
             }
         }
     }
@@ -104,7 +116,7 @@ impl Default for InversionFilterOptions {
 }
 
 /// Output of the Guerrieri-Iacoviello (2017) Inversion Filter.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct InversionFilterResult {
     /// Exact change-of-variables log-likelihood:
     /// `sum_t [ -k/2 ln(2 pi) - 1/2 ln|Sigma_eps| - 1/2 eps_t' Sigma_eps^{-1} eps_t - ln|det(H Q_t)| ]`.
@@ -127,6 +139,111 @@ pub struct InversionFilterResult {
     pub total_regime_evals: usize,
 }
 
+fn check_cov(c: &ColMat, n: usize) -> Result<(), FilterError> {
+    if c.ncols != n || c.nrows != n || !c.data.iter().all(|x| x.is_finite()) {
+        return Err(FilterError::InvalidDimension(
+            "invalid covariance shape or values",
+        ));
+    }
+    let tol = 64. * f64::EPSILON * n as f64 * c.max_abs();
+    if c.sub(&c.transpose()).max_abs() > tol
+        || (n > 0
+            && c.max_abs() > 0.
+            && nalgebra::DMatrix::from_column_slice(n, n, &c.data)
+                .symmetric_eigen()
+                .eigenvalues
+                .min()
+                < -tol)
+    {
+        return Err(FilterError::InvalidDimension(
+            "expected symmetric PSD covariance",
+        ));
+    }
+    Ok(())
+}
+
+fn validate(
+    model: &OccBinModel,
+    obs: &ObservationSpec,
+    ys: &[Vec<f64>],
+    x: &[f64],
+    h: usize,
+    exact: bool,
+) -> Result<(), FilterError> {
+    let m = obs.h.nrows;
+    if h == 0
+        || obs.h.ncols != model.n_vars
+        || x.len() != model.n_vars
+        || obs.y_bar.len() != m
+        || !x
+            .iter()
+            .chain(&obs.h.data)
+            .chain(&obs.y_bar)
+            .all(|v| v.is_finite())
+    {
+        return Err(FilterError::InvalidDimension(
+            "check horizon, observation mapping and initial state",
+        ));
+    }
+    check_cov(&obs.r_meas, m)?;
+    if exact && (m != model.n_shocks || obs.r_meas.max_abs() != 0.) {
+        return Err(FilterError::InvalidDimension(
+            "inversion requires square observations and zero measurement error",
+        ));
+    }
+    if ys
+        .iter()
+        .any(|row| row.len() != m || row.iter().any(|v| v.is_infinite() || (exact && v.is_nan())))
+    {
+        return Err(FilterError::InvalidDimension(
+            "invalid observation row, use PKF for missing values",
+        ));
+    }
+    check_cov(&obs.sigma_eps, model.n_shocks)
+}
+
+// Use a density on the supported innovation subspace when observations are
+// redundant. Adding diagonal noise here would change the specified likelihood.
+fn innovation(f: &ColMat, v: &[f64], period: usize) -> Result<(ColMat, f64, usize), FilterError> {
+    let n = f.nrows;
+    let scale = f.max_abs();
+    let tol = 64. * f64::EPSILON * n as f64 * scale;
+    if !f.data.iter().chain(v).all(|x| x.is_finite()) {
+        return Err(FilterError::InvalidDimension("nonfinite innovation"));
+    }
+    if let Ok((l, ld)) = cholesky_lower(f) {
+        if (0..n).all(|i| l.get(i, i).powi(2) > tol) {
+            return Ok((
+                crate::linalg::cholesky_solve_mat(&l, &ColMat::identity(n)),
+                ld,
+                n,
+            ));
+        }
+    }
+    check_cov(f, n)?;
+    let a = nalgebra::DMatrix::from_column_slice(n, n, &f.data);
+    let svd = a.svd(true, true);
+    let threshold = tol.max(svd.singular_values.max() * n as f64 * 64. * f64::EPSILON);
+    let mut ld = 0.;
+    let mut rank = 0;
+    for &s in svd.singular_values.iter() {
+        if s > threshold {
+            rank += 1;
+            ld += s.ln();
+        }
+    }
+    let pinv = svd
+        .pseudo_inverse(threshold)
+        .map_err(FilterError::InvalidDimension)?;
+    let inv = ColMat::from_col_major(n, n, pinv.as_slice().to_vec());
+    let projection = f.mul_vec(&inv.mul_vec(v));
+    let bound = 1e-10 * (scale.sqrt() + v.iter().fold(0.0_f64, |a, b| a.max(b.abs())));
+    if projection.iter().zip(v).any(|(a, b)| (a - b).abs() > bound) {
+        return Err(FilterError::OffSupport { period });
+    }
+    Ok((inv, ld, rank))
+}
+
 /// Run the exact Guerrieri & Iacoviello (2017, JME) Inversion Filter on `observations` (`T x k`).
 ///
 /// Requires square observation mapping (`n_obs == n_shocks`) and zero measurement error.
@@ -138,281 +255,11 @@ pub fn inversion_filter(
     x0: &[f64],
     opts: &InversionFilterOptions,
 ) -> Result<InversionFilterResult, FilterError> {
-    let n = model.n_vars;
-    let k = model.n_shocks;
-    let n_obs = obs.h.nrows;
-    if n_obs != k {
-        return Err(FilterError::InvalidDimension(
-            "Inversion Filter requires n_obs == n_shocks; use PKF for non-square systems",
-        ));
-    }
-    if x0.len() != n {
-        return Err(FilterError::InvalidDimension("x0 length must equal n_vars"));
-    }
-
-    let (chol_sig, log_det_sig) = cholesky_lower(&obs.sigma_eps)?;
-    let const_term = -0.5 * (k as f64) * (2.0 * PI).ln() - 0.5 * log_det_sig;
-
-    let t_len = observations.len();
-    let h = opts.solver.max_horizon;
-    let mut ws = OccBinWorkspace::new(model, h);
-
-    let mut states = Vec::with_capacity(t_len);
-    let mut shocks = Vec::with_capacity(t_len);
-    let mut regimes = Vec::with_capacity(t_len);
-    let mut expected_durations = Vec::with_capacity(t_len);
-    let mut decision_rules = Vec::with_capacity(t_len);
-    let mut period_loglik = Vec::with_capacity(t_len);
-    let mut period_log_abs_det_j = Vec::with_capacity(t_len);
-    let mut total_loglik = 0.0;
-    let mut total_regime_evals = 0usize;
-
-    let mut x_prev = x0.to_vec();
-    let mut prev_regime_seq = vec![0u8; h];
-    let mut j_mat = ColMat::zeros(k, k);
-    let mut j_piv = vec![0usize; k];
-    let mut rhs_y = vec![0.0; k];
-    let mut base_x = vec![0.0; n];
-    let mut eps_cand = vec![0.0; k];
-    let zero_eps = vec![0.0; k];
-
-    for (t, y_t) in observations.iter().enumerate() {
-        if y_t.len() != k {
-            return Err(FilterError::InvalidDimension("observation row length mismatch"));
-        }
-
-        // Warm-start candidate regime by shifting previous period's converged sequence left by 1
-        if t == 0 {
-            ws.regime_guess[..h].fill(0);
-        } else {
-            for i in 0..(h - 1) {
-                ws.regime_guess[i] = prev_regime_seq[i + 1];
-            }
-            ws.regime_guess[h - 1] = 0;
-        }
-
-        let mut converged = false;
-        let mut final_log_det_j = 0.0;
-        let mut final_t_last = 0usize;
-        ws.visited.clear();
-
-        for _iter in 0..opts.max_regime_iter {
-            total_regime_evals += 1;
-            let t_last = last_binding_period(&ws.regime_guess[..h]);
-            if t_last >= h {
-                break;
-            }
-            ws.visited.push(fnv1a(&ws.regime_guess[..h]));
-
-            // Compute (P_1..P_T, d_1..d_T, Q_1) for guessed regime
-            backward_recursion_from_workspace(
-                model,
-                &mut ws,
-                t_last,
-                &zero_eps,
-                None,
-                true,
-                opts.solver.kernel_mode,
-            )?;
-
-            // Base state without shock: base_x = P_1 * x_prev + d_1
-            if t_last == 0 {
-                base_x.fill(0.0);
-                dgemv_add(&mut base_x, &model.ref_solution.p, &x_prev);
-                // J = H * Q_ref
-                j_mat.fill_zero();
-                crate::linalg::dgemm_add(&mut j_mat, &obs.h, &model.ref_solution.q);
-            } else {
-                base_x.copy_from_slice(&ws.d_store[0]);
-                dgemv_add(&mut base_x, &ws.p_store[0], &x_prev);
-                // J = H * Q_1
-                j_mat.fill_zero();
-                crate::linalg::dgemm_add(&mut j_mat, &obs.h, &ws.q1_buf);
-            }
-
-            // rhs_y = y_t - y_bar - H * base_x
-            let h_base = obs.h.mul_vec(&base_x);
-            for i in 0..k {
-                rhs_y[i] = y_t[i] - obs.y_bar[i] - h_base[i];
-            }
-
-            // Solve J * eps_cand = rhs_y
-            let mut j_lu = j_mat.data.clone();
-            let log_det_j = match lu_factor_inplace(&mut j_lu, &mut j_piv, k) {
-                Ok(ld) => ld,
-                Err(_) => {
-                    // Singular Jacobian under this regime guess (e.g. ZLB pins observable rate)
-                    return Err(FilterError::InversionFailed {
-                        period: t,
-                        reason: "singular Jacobian H * Q_1(r) — use PKF when an observable is pinned by the constraint",
-                    });
-                }
-            };
-            eps_cand.copy_from_slice(&rhs_y);
-            lu_solve_vec_inplace(&j_lu, &j_piv, k, &mut eps_cand);
-
-            // Compute shock_impact = Q_1 * eps_cand and run forward check
-            ws.shock_impact.fill(0.0);
-            if t_last == 0 {
-                dgemv_add(&mut ws.shock_impact, &model.ref_solution.q, &eps_cand);
-            } else {
-                dgemv_add(&mut ws.shock_impact, &ws.q1_buf, &eps_cand);
-            }
-            forward_check_in_place(
-                model,
-                &mut ws,
-                &x_prev,
-                &eps_cand,
-                None,
-                t_last,
-                h,
-                opts.solver.kernel_mode,
-            );
-
-            if ws.regime_next[..h] == ws.regime_guess[..h] {
-                converged = true;
-                final_log_det_j = log_det_j;
-                final_t_last = t_last;
-                break;
-            }
-
-            let next_h = fnv1a(&ws.regime_next[..h]);
-            if ws.visited.contains(&next_h) {
-                break;
-            }
-            ws.regime_guess[..h].copy_from_slice(&ws.regime_next[..h]);
-        }
-
-        // Optional systematic search over contiguous 1-constraint binding durations if fixed-point cycled
-        if !converged && opts.enable_duration_search && model.n_constraints() == 1 {
-            'search: for start in 0..=3 {
-                for dur in 0..=opts.max_search_dur {
-                    if start + dur >= h {
-                        continue;
-                    }
-                    ws.regime_guess[..h].fill(0);
-                    for tau in start..(start + dur) {
-                        ws.regime_guess[tau] = 1;
-                    }
-                    total_regime_evals += 1;
-                    let t_last = last_binding_period(&ws.regime_guess[..h]);
-                    if backward_recursion_from_workspace(
-                        model,
-                        &mut ws,
-                        t_last,
-                        &zero_eps,
-                        None,
-                        true,
-                        opts.solver.kernel_mode,
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
-                    if t_last == 0 {
-                        base_x.fill(0.0);
-                        dgemv_add(&mut base_x, &model.ref_solution.p, &x_prev);
-                        j_mat.fill_zero();
-                        crate::linalg::dgemm_add(&mut j_mat, &obs.h, &model.ref_solution.q);
-                    } else {
-                        base_x.copy_from_slice(&ws.d_store[0]);
-                        dgemv_add(&mut base_x, &ws.p_store[0], &x_prev);
-                        j_mat.fill_zero();
-                        crate::linalg::dgemm_add(&mut j_mat, &obs.h, &ws.q1_buf);
-                    }
-                    let h_base = obs.h.mul_vec(&base_x);
-                    for i in 0..k {
-                        rhs_y[i] = y_t[i] - obs.y_bar[i] - h_base[i];
-                    }
-                    let mut j_lu = j_mat.data.clone();
-                    let Ok(log_det_j) = lu_factor_inplace(&mut j_lu, &mut j_piv, k) else {
-                        continue;
-                    };
-                    eps_cand.copy_from_slice(&rhs_y);
-                    lu_solve_vec_inplace(&j_lu, &j_piv, k, &mut eps_cand);
-                    ws.shock_impact.fill(0.0);
-                    if t_last == 0 {
-                        dgemv_add(&mut ws.shock_impact, &model.ref_solution.q, &eps_cand);
-                    } else {
-                        dgemv_add(&mut ws.shock_impact, &ws.q1_buf, &eps_cand);
-                    }
-                    forward_check_in_place(
-                        model,
-                        &mut ws,
-                        &x_prev,
-                        &eps_cand,
-                        None,
-                        t_last,
-                        h,
-                        opts.solver.kernel_mode,
-                    );
-                    if ws.regime_next[..h] == ws.regime_guess[..h] {
-                        converged = true;
-                        final_log_det_j = log_det_j;
-                        final_t_last = t_last;
-                        break 'search;
-                    }
-                }
-            }
-        }
-
-        if !converged {
-            return Err(FilterError::InversionFailed {
-                period: t,
-                reason: "regime fixed point did not converge",
-            });
-        }
-
-        // Exact log-likelihood contribution at period t
-        let sig_inv_eps = cholesky_solve_vec(&chol_sig, &eps_cand);
-        let quad = ddot(&eps_cand, &sig_inv_eps);
-        let ll_t = const_term - 0.5 * quad - final_log_det_j;
-        total_loglik += ll_t;
-
-        let x_cur = ws.x_traj[1].clone();
-        let (p1, d1, q1) = if final_t_last == 0 {
-            (
-                model.ref_solution.p.clone(),
-                vec![0.0; n],
-                model.ref_solution.q.clone(),
-            )
-        } else {
-            (ws.p_store[0].clone(), ws.d_store[0].clone(), ws.q1_buf.clone())
-        };
-
-        prev_regime_seq.copy_from_slice(&ws.regime_guess[..h]);
-        period_loglik.push(ll_t);
-        period_log_abs_det_j.push(final_log_det_j);
-        states.push(x_cur.clone());
-        shocks.push(eps_cand.clone());
-        regimes.push(ws.regime_guess[0]);
-        expected_durations.push(extract_durations(&ws.regime_guess[..h], model.n_constraints()));
-        decision_rules.push(PeriodDecisionRule {
-            p1,
-            d1,
-            q1,
-            regime_seq: prev_regime_seq.clone(),
-            last_binding_period: final_t_last,
-        });
-
-        x_prev = x_cur;
-    }
-
-    Ok(InversionFilterResult {
-        log_likelihood: total_loglik,
-        period_loglik,
-        period_log_abs_det_j,
-        states,
-        shocks,
-        regimes,
-        expected_durations,
-        decision_rules,
-        total_regime_evals,
-    })
+    let mut ws = OccBinWorkspace::new(model, opts.solver.max_horizon);
+    invert(model, obs, observations, x0, &mut ws, opts, true)
 }
 
-/// Fast zero-overhead likelihood evaluation for MCMC (Guerrieri-Iacoviello 2017 Inversion Filter).
-/// Reuses `ws` without storing full per-period decision rule matrices.
+/// Likelihood-only variant with the same duration search and validity checks.
 pub fn inversion_filter_loglik_fast(
     model: &OccBinModel,
     obs: &ObservationSpec,
@@ -421,10 +268,30 @@ pub fn inversion_filter_loglik_fast(
     ws: &mut OccBinWorkspace,
     opts: &InversionFilterOptions,
 ) -> Result<(f64, usize), FilterError> {
+    let result = invert(model, obs, observations, x0, ws, opts, false)?;
+    Ok((result.log_likelihood, result.total_regime_evals))
+}
+
+fn invert(
+    model: &OccBinModel,
+    obs: &ObservationSpec,
+    observations: &[Vec<f64>],
+    x0: &[f64],
+    ws: &mut OccBinWorkspace,
+    opts: &InversionFilterOptions,
+    store: bool,
+) -> Result<InversionFilterResult, FilterError> {
+    validate(model, obs, observations, x0, opts.solver.max_horizon, true)?;
+    if (ws.n, ws.k) != (model.n_vars, model.n_shocks) {
+        return Err(FilterError::InvalidDimension("workspace/model mismatch"));
+    }
+    let mut out = InversionFilterResult::default();
     let n = model.n_vars;
     let k = model.n_shocks;
     if obs.h.nrows != k {
-        return Err(FilterError::InvalidDimension("Inversion Filter requires n_obs == n_shocks"));
+        return Err(FilterError::InvalidDimension(
+            "Inversion Filter requires n_obs == n_shocks",
+        ));
     }
     let (chol_sig, log_det_sig) = cholesky_lower(&obs.sigma_eps)?;
     let const_term = -0.5 * (k as f64) * (2.0 * PI).ln() - 0.5 * log_det_sig;
@@ -435,7 +302,7 @@ pub fn inversion_filter_loglik_fast(
     let mut x_prev = x0.to_vec();
     let mut prev_regime_seq = vec![0u8; h];
     let mut j_mat = ColMat::zeros(k, k);
-    let mut j_lu = vec![0.0; k * k];
+    let mut sig_inv_eps = vec![0.; k];
     let mut j_piv = vec![0usize; k];
     let mut rhs_y = vec![0.0; k];
     let mut base_x = vec![0.0; n];
@@ -458,14 +325,29 @@ pub fn inversion_filter_loglik_fast(
         let mut converged = false;
         let mut final_log_det_j = 0.0;
 
-        for _ in 0..opts.max_regime_iter {
+        let mut candidates = (0..h).flat_map(|start| {
+            (1..=opts.max_search_dur.min(h - 1 - start)).map(move |dur| (start, dur))
+        });
+        let mut search = false;
+        let mut restarted = false;
+        let mut iteration = 0;
+        loop {
+            if iteration >= opts.max_regime_iter || ws.regime_guess[h - 1] != 0 {
+                search = true;
+            }
+            if search {
+                if !opts.enable_duration_search || model.n_constraints() != 1 {
+                    break;
+                }
+                let Some((start, duration)) = candidates.next() else {
+                    break;
+                };
+                ws.regime_guess[..h].fill(0);
+                ws.regime_guess[start..start + duration].fill(1);
+            }
+            iteration += 1;
             total_evals += 1;
             let t_last = last_binding_period(&ws.regime_guess[..h]);
-            if t_last >= h {
-                break;
-            }
-            ws.visited.push(fnv1a(&ws.regime_guess[..h]));
-
             backward_recursion_from_workspace(
                 model,
                 ws,
@@ -494,10 +376,23 @@ pub fn inversion_filter_loglik_fast(
                 rhs_y[i] = y_t[i] - obs.y_bar[i] - h_base[i];
             }
 
-            j_lu.copy_from_slice(&j_mat.data);
-            let log_det_j = lu_factor_inplace(&mut j_lu, &mut j_piv, k)?;
+            let Ok(log_det_j) = lu_factor_inplace(&mut j_mat.data, &mut j_piv, k) else {
+                if search {
+                    continue;
+                }
+                // A shifted forecast may pin today's actual rate even when the observation is above the floor.
+                if !restarted && t_last > 0 {
+                    ws.regime_guess[..h].fill(0);
+                    restarted = true;
+                    continue;
+                }
+                return Err(FilterError::InversionFailed {
+                    period: t,
+                    reason: "singular observation Jacobian, use PKF",
+                });
+            };
             eps_cand.copy_from_slice(&rhs_y);
-            lu_solve_vec_inplace(&j_lu, &j_piv, k, &mut eps_cand);
+            lu_solve_vec_inplace(&j_mat.data, &j_piv, k, &mut eps_cand);
 
             ws.shock_impact.fill(0.0);
             if t_last == 0 {
@@ -521,10 +416,11 @@ pub fn inversion_filter_loglik_fast(
                 final_log_det_j = log_det_j;
                 break;
             }
-            let nh = fnv1a(&ws.regime_next[..h]);
-            if ws.visited.contains(&nh) {
-                break;
+            if search {
+                continue;
             }
+            ws.visited.push(fnv1a(&ws.regime_guess[..h]));
+            search = ws.visited.contains(&fnv1a(&ws.regime_next[..h]));
             ws.regime_guess[..h].copy_from_slice(&ws.regime_next[..h]);
         }
 
@@ -535,14 +431,47 @@ pub fn inversion_filter_loglik_fast(
             });
         }
 
-        let sig_inv_eps = cholesky_solve_vec(&chol_sig, &eps_cand);
+        sig_inv_eps.copy_from_slice(&eps_cand);
+        cholesky_solve_into(&chol_sig, &mut sig_inv_eps);
         let quad = ddot(&eps_cand, &sig_inv_eps);
-        total_ll += const_term - 0.5 * quad - final_log_det_j;
+        let ll = const_term - 0.5 * quad - final_log_det_j;
+        total_ll += ll;
+        if !total_ll.is_finite() {
+            return Err(FilterError::InversionFailed {
+                period: t,
+                reason: "nonfinite likelihood",
+            });
+        }
+        if store {
+            let seq = &ws.regime_guess[..h];
+            let last = last_binding_period(seq);
+            let (p1, d1) = if last == 0 {
+                (model.ref_solution.p.clone(), vec![0.; n])
+            } else {
+                (ws.p_store[0].clone(), ws.d_store[0].clone())
+            };
+            out.decision_rules.push(PeriodDecisionRule {
+                p1,
+                d1,
+                q1: ws.q1_buf.clone(),
+                regime_seq: seq.to_vec(),
+                last_binding_period: last,
+            });
+            out.states.push(ws.x_traj[1].clone());
+            out.shocks.push(eps_cand.clone());
+            out.regimes.push(seq[0]);
+            out.expected_durations
+                .push(extract_durations(seq, model.n_constraints()));
+            out.period_loglik.push(ll);
+            out.period_log_abs_det_j.push(final_log_det_j);
+        }
         prev_regime_seq.copy_from_slice(&ws.regime_guess[..h]);
         x_prev.copy_from_slice(&ws.x_traj[1]);
     }
 
-    Ok((total_ll, total_evals))
+    out.log_likelihood = total_ll;
+    out.total_regime_evals = total_evals;
+    Ok(out)
 }
 
 // ============================================================================
@@ -580,6 +509,8 @@ impl Default for PkfOptions {
 /// Stored per-period filter quantities needed by the exact Durbin-Koopman smoother.
 #[derive(Debug, Clone)]
 pub struct PkfStepCache {
+    pub innovation_rank: usize,
+    pub regime_matched: bool,
     pub rule: PeriodDecisionRule,
     pub x_pred: Vec<f64>,
     pub cov_pred: ColMat,
@@ -668,6 +599,10 @@ pub fn pkf_filter(
     let h_hor = opts.solver.max_horizon;
 
     let x0 = opts.init_mean.clone().unwrap_or_else(|| vec![0.0; n]);
+    validate(model, obs, observations, &x0, h_hor, false)?;
+    if let Some(c) = &opts.init_cov {
+        check_cov(c, n)?;
+    }
     let cov0 = match &opts.init_cov {
         Some(c) => c.clone(),
         None => reference_steady_state_cov(model, &obs.sigma_eps)?,
@@ -738,7 +673,11 @@ pub fn pkf_filter(
                     model.ref_solution.q.clone(),
                 )
             } else {
-                (ws.p_store[0].clone(), ws.d_store[0].clone(), ws.q1_buf.clone())
+                (
+                    ws.p_store[0].clone(),
+                    ws.d_store[0].clone(),
+                    ws.q1_buf.clone(),
+                )
             };
 
             // 1. Kalman Predict:
@@ -753,6 +692,7 @@ pub fn pkf_filter(
             let cov_pred = p_cov_pt.add(&q_sig_qt);
 
             // 2. Kalman Update (handling m_t == 0 missing-all-obs cleanly)
+            let mut rank = 0;
             let (x_filt, cov_filt, eps_filt, x_prev_upd, v_t, f_inv, k_gain, ll_t) = if m_t == 0 {
                 (
                     x_pred.clone(),
@@ -773,12 +713,13 @@ pub fn pkf_filter(
                 // F_t = H_t Sigma_{t|t-1} H_t' + R_t
                 let cov_ht = dgemm_nt(&cov_pred, &h_t); // n x m_t
                 let f_mat = h_t.mul(&cov_ht).add(&r_t); // m_t x m_t
-                let (f_inv, log_det_f) = spd_inv_and_logdet(&f_mat)?;
+                let (f_inv, log_det_f, r) = innovation(&f_mat, &v_t, t)?;
+                rank = r;
 
                 // f_inv_v = F_t^{-1} v_t
                 let f_inv_v = f_inv.mul_vec(&v_t);
                 let quad = ddot(&v_t, &f_inv_v);
-                let ll_t = -0.5 * ((m_t as f64) * (2.0 * PI).ln() + log_det_f + quad);
+                let ll_t = -0.5 * ((rank as f64) * (2.0 * PI).ln() + log_det_f + quad);
 
                 // K_t = Sigma_{t|t-1} H_t' F_t^{-1}
                 let k_gain = cov_ht.mul(&f_inv); // n x m_t
@@ -823,7 +764,9 @@ pub fn pkf_filter(
                 let mut x_prev_upd = x_prev.clone();
                 dgemv_add(&mut x_prev_upd, &cov_prev, &pt_ht_finv_v);
 
-                (x_filt, cov_filt, eps_filt, x_prev_upd, v_t, f_inv, k_gain, ll_t)
+                (
+                    x_filt, cov_filt, eps_filt, x_prev_upd, v_t, f_inv, k_gain, ll_t,
+                )
             };
 
             // 3. Regime consistency verification (GPR 2021 Algorithm 1):
@@ -846,9 +789,16 @@ pub fn pkf_filter(
             let is_cycle = !matched && ws.visited.contains(&next_hash);
             let is_last = iter + 1 == opts.max_regime_iter;
 
-            if matched || is_cycle || is_last {
-                // Accept current consistent (or best cycle-guarded) regime
+            if !matched && (is_cycle || is_last) {
+                return Err(FilterError::PkfRegimeDidNotConverge { period: t });
+            }
+            if matched {
+                if !ll_t.is_finite() {
+                    return Err(FilterError::InvalidDimension("nonfinite likelihood"));
+                }
                 step_out = Some(PkfStepCache {
+                    innovation_rank: rank,
+                    regime_matched: matched,
                     rule: PeriodDecisionRule {
                         p1: p_t,
                         d1: d_t,
@@ -927,66 +877,77 @@ pub fn pkf_smooth(obs: &ObservationSpec, pkf: &PkfResult) -> PksResult {
     let mut lambda_fut = vec![0.0; n];
     let mut big_lambda_fut = ColMat::zeros(n, n);
 
+    // Reuse fixed-size scratch across the entire backward pass. Reshape
+    // observation buffers only when the number of available rows changes.
+    use crate::linalg::{daxpy_inplace, dgemm_add};
+    let mut tmp = ColMat::zeros(n, n);
+    let mut l = ColMat::zeros(n, n);
+    let mut trans = ColMat::zeros(n, n);
+    let mut info = ColMat::zeros(n, n);
+    let mut wh = ColMat::zeros(obs.h.nrows, n);
+    let mut wv = vec![0.; obs.h.nrows];
+    let mut r = vec![0.; n];
+    let mut qt_r = vec![0.; k];
     for t in (0..t_len).rev() {
         let st = &pkf.steps[t];
-        let m_t = st.obs_indices.len();
-
-        // r_t = H_t' F_t^{-1} v_t + (I - K_t H_t)' lambda_fut
-        // N_t = H_t' F_t^{-1} H_t + (I - K_t H_t)' big_lambda_fut (I - K_t H_t)
-        let (r_t, n_mat) = if m_t == 0 {
-            (lambda_fut.clone(), big_lambda_fut.clone())
+        let m = st.obs_indices.len();
+        if m == 0 {
+            r.copy_from_slice(&lambda_fut);
+            info.copy_from(&big_lambda_fut);
         } else {
-            let f_inv_v = st.f_inv.mul_vec(&st.v_t);
-            let ht_finv_v = st.h_t.mul_t_vec(&f_inv_v);
-
-            let kh = st.k_gain.mul(&st.h_t);
-            let mut i_minus_kh = ColMat::identity(n);
-            for idx in 0..i_minus_kh.data.len() {
-                i_minus_kh.data[idx] -= kh.data[idx];
-            }
-
-            let mut r_t = i_minus_kh.mul_t_vec(&lambda_fut);
+            // L = I - KH, r = L' lambda + H' W v, N = L' Lambda L + H' W H
+            l.fill_zero();
+            dgemm_add(&mut l, &st.k_gain, &st.h_t);
+            l.scale(-1.);
             for i in 0..n {
-                r_t[i] += ht_finv_v[i];
+                l.add_assign_at(i, i, 1.);
             }
-
-            let finv_h = st.f_inv.mul(&st.h_t); // m_t x n
-            let ht_finv_h = st.h_t.transpose().mul(&finv_h); // n x n
-            let imkh_t = i_minus_kh.transpose();
-            let tmp = imkh_t.mul(&big_lambda_fut).mul(&i_minus_kh);
-            let n_mat = ht_finv_h.add(&tmp);
-            (r_t, n_mat)
-        };
-
-        // Smoothed state: x_{t|T} = x_{t|t-1} + Sigma_{t|t-1} r_t
-        let mut x_sm = st.x_pred.clone();
-        dgemv_add(&mut x_sm, &st.cov_pred, &r_t);
-
-        // Smoothed covariance: Sigma_{t|T} = Sigma_{t|t-1} - Sigma_{t|t-1} N_t Sigma_{t|t-1}
-        let s_n = st.cov_pred.mul(&n_mat);
-        let s_n_s = s_n.mul(&st.cov_pred);
-        let mut cov_sm = st.cov_pred.sub(&s_n_s);
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let avg = 0.5 * (cov_sm.get(i, j) + cov_sm.get(j, i));
-                cov_sm.set(i, j, avg);
-                cov_sm.set(j, i, avg);
+            transpose_into(&l, &mut trans);
+            r.fill(0.);
+            dgemv_add(&mut r, &trans, &lambda_fut);
+            wv[..m].fill(0.);
+            dgemv_add(&mut wv[..m], &st.f_inv, &st.v_t);
+            tmp.fill_zero();
+            dgemm_add(&mut tmp, &trans, &big_lambda_fut);
+            info.fill_zero();
+            dgemm_add(&mut info, &tmp, &l);
+            wh.nrows = m;
+            wh.data.resize(m * n, 0.);
+            wh.fill_zero();
+            dgemm_add(&mut wh, &st.f_inv, &st.h_t);
+            for j in 0..n {
+                r[j] += ddot(st.h_t.col(j), &wv[..m]);
+                for i in 0..n {
+                    info.add_assign_at(i, j, ddot(st.h_t.col(i), wh.col(j)));
+                }
             }
         }
-
-        // Smoothed shock: eps_{t|T} = Sigma_eps Q_t' r_t
-        let qt_r = st.rule.q1.mul_t_vec(&r_t);
-        let eps_sm = obs.sigma_eps.mul_vec(&qt_r);
-
-        smoothed_states[t] = x_sm;
-        smoothed_covs[t] = cov_sm;
-        smoothed_shocks[t] = eps_sm;
-
-        // Propagate adjoint backward to t - 1:
-        // lambda_{t-1} = P_t' r_t,  Lambda_{t-1} = P_t' N_t P_t
-        lambda_fut = st.rule.p1.mul_t_vec(&r_t);
-        let pt = st.rule.p1.transpose();
-        big_lambda_fut = pt.mul(&n_mat).mul(&st.rule.p1);
+        smoothed_states[t].copy_from_slice(&st.x_pred);
+        dgemv_add(&mut smoothed_states[t], &st.cov_pred, &r);
+        tmp.fill_zero();
+        dgemm_add(&mut tmp, &st.cov_pred, &info);
+        let cov = &mut smoothed_covs[t];
+        dgemm_add(cov, &tmp, &st.cov_pred);
+        cov.scale(-1.);
+        daxpy_inplace(&mut cov.data, &st.cov_pred.data, 1.);
+        for i in 0..n {
+            for j in i + 1..n {
+                let avg = 0.5 * (cov.get(i, j) + cov.get(j, i));
+                cov.set(i, j, avg);
+                cov.set(j, i, avg);
+            }
+        }
+        for (i, x) in qt_r.iter_mut().enumerate() {
+            *x = ddot(st.rule.q1.col(i), &r);
+        }
+        dgemv_add(&mut smoothed_shocks[t], &obs.sigma_eps, &qt_r);
+        transpose_into(&st.rule.p1, &mut trans);
+        lambda_fut.fill(0.);
+        dgemv_add(&mut lambda_fut, &trans, &r);
+        tmp.fill_zero();
+        dgemm_add(&mut tmp, &trans, &info);
+        big_lambda_fut.fill_zero();
+        dgemm_add(&mut big_lambda_fut, &tmp, &st.rule.p1);
     }
 
     // Smoothed initial state x_{0|T} = x_{0|0} + Sigma_{0|0} lambda_0
@@ -999,10 +960,15 @@ pub fn pkf_smooth(obs: &ObservationSpec, pkf: &PkfResult) -> PksResult {
     let mut max_res = 0.0_f64;
     for t in 0..t_len {
         let st = &pkf.steps[t];
-        let x_prev_sm = if t == 0 { &x0_smooth } else { &smoothed_states[t - 1] };
-        let mut recon = st.rule.d1.clone();
-        dgemv_add(&mut recon, &st.rule.p1, x_prev_sm);
-        dgemv_add(&mut recon, &st.rule.q1, &smoothed_shocks[t]);
+        let x_prev_sm = if t == 0 {
+            &x0_smooth
+        } else {
+            &smoothed_states[t - 1]
+        };
+        let recon = &mut r[..];
+        recon.copy_from_slice(&st.rule.d1);
+        dgemv_add(recon, &st.rule.p1, x_prev_sm);
+        dgemv_add(recon, &st.rule.q1, &smoothed_shocks[t]);
         for i in 0..n {
             max_res = max_res.max((smoothed_states[t][i] - recon[i]).abs());
         }
@@ -1041,8 +1007,12 @@ pub fn pkf_filter_and_smooth(
             let mut updated_regimes = Vec::with_capacity(observations.len());
             let mut any_changed = false;
             for t in 0..observations.len() {
-                let x_prev = if t == 0 { &pks.x0_smooth } else { &pks.smoothed_states[t - 1] };
-                let (_, _, _) = crate::solver::solve_period_in_place(
+                let x_prev = if t == 0 {
+                    &pks.x0_smooth
+                } else {
+                    &pks.smoothed_states[t - 1]
+                };
+                let (status, _, _) = crate::solver::solve_period_in_place(
                     model,
                     &mut ws,
                     x_prev,
@@ -1052,6 +1022,10 @@ pub fn pkf_filter_and_smooth(
                     true,
                     &opts.solver,
                 );
+                use crate::ConvergenceStatus::*;
+                if !matches!(status, Converged | CurbRetrenchConverged) {
+                    return Err(FilterError::PkfRegimeDidNotConverge { period: t });
+                }
                 let new_seq = ws.regime_guess[..h_hor].to_vec();
                 if new_seq != pks.decision_rules[t].regime_seq {
                     any_changed = true;
@@ -1106,7 +1080,9 @@ fn pkf_filter_fixed_regimes(
     let mut total_loglik = 0.0;
 
     for (t, y_full) in observations.iter().enumerate() {
-        let obs_indices: Vec<usize> = (0..obs.h.nrows).filter(|&i| y_full[i].is_finite()).collect();
+        let obs_indices: Vec<usize> = (0..obs.h.nrows)
+            .filter(|&i| y_full[i].is_finite())
+            .collect();
         let m_t = obs_indices.len();
         let (h_t, y_t, y_bar_t, r_t) = slice_observation(obs, y_full, &obs_indices);
 
@@ -1115,9 +1091,17 @@ fn pkf_filter_fixed_regimes(
         backward_recursion_from_workspace(model, &mut ws, t_last, &zero_eps, None, true, mode)?;
 
         let (p_t, d_t, q_t) = if t_last == 0 {
-            (model.ref_solution.p.clone(), vec![0.0; n], model.ref_solution.q.clone())
+            (
+                model.ref_solution.p.clone(),
+                vec![0.0; n],
+                model.ref_solution.q.clone(),
+            )
         } else {
-            (ws.p_store[0].clone(), ws.d_store[0].clone(), ws.q1_buf.clone())
+            (
+                ws.p_store[0].clone(),
+                ws.d_store[0].clone(),
+                ws.q1_buf.clone(),
+            )
         };
 
         let mut x_pred = d_t.clone();
@@ -1125,16 +1109,26 @@ fn pkf_filter_fixed_regimes(
         let p_cov = p_t.mul(&cov_prev);
         let cov_pred = dgemm_nt(&p_cov, &p_t).add(&dgemm_nt(&q_t.mul(&obs.sigma_eps), &q_t));
 
+        let mut rank = 0;
         let (x_filt, cov_filt, eps_filt, v_t, f_inv, k_gain, ll_t) = if m_t == 0 {
-            (x_pred.clone(), cov_pred.clone(), vec![0.0; k], Vec::new(), ColMat::zeros(0, 0), ColMat::zeros(n, 0), 0.0)
+            (
+                x_pred.clone(),
+                cov_pred.clone(),
+                vec![0.0; k],
+                Vec::new(),
+                ColMat::zeros(0, 0),
+                ColMat::zeros(n, 0),
+                0.0,
+            )
         } else {
             let h_xpred = h_t.mul_vec(&x_pred);
             let v_t: Vec<f64> = (0..m_t).map(|i| y_t[i] - y_bar_t[i] - h_xpred[i]).collect();
             let cov_ht = dgemm_nt(&cov_pred, &h_t);
             let f_mat = h_t.mul(&cov_ht).add(&r_t);
-            let (f_inv, log_det_f) = spd_inv_and_logdet(&f_mat)?;
+            let (f_inv, log_det_f, r) = innovation(&f_mat, &v_t, t)?;
+            rank = r;
             let f_inv_v = f_inv.mul_vec(&v_t);
-            let ll_t = -0.5 * ((m_t as f64) * (2.0 * PI).ln() + log_det_f + ddot(&v_t, &f_inv_v));
+            let ll_t = -0.5 * ((rank as f64) * (2.0 * PI).ln() + log_det_f + ddot(&v_t, &f_inv_v));
             let k_gain = cov_ht.mul(&f_inv);
             let mut x_filt = x_pred.clone();
             dgemv_add(&mut x_filt, &k_gain, &v_t);
@@ -1147,7 +1141,9 @@ fn pkf_filter_fixed_regimes(
             if r_t.max_abs() > 0.0 {
                 cov_filt = cov_filt.add(&dgemm_nt(&k_gain.mul(&r_t), &k_gain));
             }
-            let eps_filt = obs.sigma_eps.mul_vec(&q_t.mul_t_vec(&h_t.mul_t_vec(&f_inv_v)));
+            let eps_filt = obs
+                .sigma_eps
+                .mul_vec(&q_t.mul_t_vec(&h_t.mul_t_vec(&f_inv_v)));
             (x_filt, cov_filt, eps_filt, v_t, f_inv, k_gain, ll_t)
         };
 
@@ -1161,6 +1157,8 @@ fn pkf_filter_fixed_regimes(
         regimes.push(regime_seqs[t][0]);
         expected_durations.push(extract_durations(&regime_seqs[t], model.n_constraints()));
         steps.push(PkfStepCache {
+            innovation_rank: rank,
+            regime_matched: false,
             rule: PeriodDecisionRule {
                 p1: p_t,
                 d1: d_t,
@@ -1229,4 +1227,12 @@ fn fnv1a(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+fn transpose_into(a: &ColMat, b: &mut ColMat) {
+    for i in 0..a.nrows {
+        for j in 0..a.ncols {
+            b.set(j, i, a.get(i, j));
+        }
+    }
 }

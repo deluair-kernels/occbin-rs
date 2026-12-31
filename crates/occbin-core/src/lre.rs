@@ -32,6 +32,7 @@ pub struct LreSolution {
 
 #[derive(Debug, Clone)]
 pub enum LreError {
+    InvalidModel(&'static str),
     LinAlg(LinAlgError),
     Indeterminate { rho_p: f64, rho_f: f64 },
     Unstable { rho_p: f64, rho_f: f64 },
@@ -41,6 +42,7 @@ pub enum LreError {
 impl fmt::Display for LreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidModel(reason) => write!(f, "invalid model: {reason}"),
             Self::LinAlg(e) => write!(f, "LRE linear algebra error: {}", e),
             Self::Indeterminate { rho_p, rho_f } => write!(
                 f,
@@ -53,7 +55,11 @@ impl fmt::Display for LreError {
                 rho_p, rho_f
             ),
             Self::NonConvergent { residual } => {
-                write!(f, "Cyclic Reduction did not converge (residual = {:e})", residual)
+                write!(
+                    f,
+                    "Cyclic Reduction did not converge (residual = {:e})",
+                    residual
+                )
             }
         }
     }
@@ -85,6 +91,15 @@ pub fn solve_lre(
     assert_eq!(c.ncols, n);
     assert_eq!(e.nrows, n);
 
+    if n == 0
+        || !tol.is_finite()
+        || tol <= 0.
+        || [a, b, c, e]
+            .iter()
+            .any(|m| m.data.iter().any(|v| !v.is_finite()))
+    {
+        return Err(LreError::NonConvergent { residual: f64::NAN });
+    }
     let (p, iterations) = match cyclic_reduction(a, b, c, max_iter, tol) {
         Ok(res) => res,
         Err(_) => {
@@ -138,10 +153,10 @@ pub fn solve_lre(
     let rho_p = spectral_radius(&p)?;
     let rho_f = spectral_radius(&f)?;
 
-    if rho_p >= 1.0 + 1e-9 {
+    if !rho_p.is_finite() || rho_p >= 1.0 {
         return Err(LreError::Unstable { rho_p, rho_f });
     }
-    if rho_f >= 1.0 + 1e-9 {
+    if !rho_f.is_finite() || rho_f >= 1.0 {
         return Err(LreError::Indeterminate { rho_p, rho_f });
     }
 

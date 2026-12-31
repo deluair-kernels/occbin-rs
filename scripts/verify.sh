@@ -1,63 +1,46 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-}" in ""|--record) ;; *) echo "Usage: ./scripts/verify.sh [--record]" >&2; exit 2;; esac
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
-
-echo "=== [Gate 1/6] Zero Hosted GitHub Actions CI Check ==="
-if [ -d ".github/workflows" ] && find .github/workflows -maxdepth 2 \( -name '*.yml' -o -name '*.yaml' \) | grep -q .; then
-  echo "FAIL: Found hosted GitHub Actions workflow under .github/workflows/. All CI must be local." >&2
+echo "Checking local-only verification and tracked files"
+if [[ -d .github/workflows ]] && find .github/workflows \( -name '*.yaml' -o -name '*.yml' \) | grep -q .; then
+  echo "Hosted workflows are disabled" >&2
   exit 1
 fi
-echo "PASS: Zero .github/workflows/*.yml files."
-
-echo "=== [Gate 2/6] Cargo Release Build & Test Suite ==="
-cargo test --release
-cargo build --release
-
-echo "=== [Gate 3/6] CLI Smoke Verification ==="
-./target/release/occbin models >/dev/null
-./target/release/occbin irf --model nk_zlb --shock 0 --size -0.025 --horizon 16 >/dev/null
-./target/release/occbin sim --model nk_collateral_zlb --periods 40 --seed 7 >/dev/null
-./target/release/occbin filter --model nk_zlb --periods 32 --mode inversion >/dev/null
-./target/release/occbin filter --model nk_zlb --periods 32 --mode pkf >/dev/null
-./target/release/occbin decomp --model nk_zlb --periods 32 >/dev/null
-echo "PASS: All CLI subcommands exited 0."
-
-echo "=== [Gate 4/6] Compile Clang -O3 C Reference ==="
-clang -O3 -mcpu=native -Wall -Wextra -o benchmarks/reference_c benchmarks/reference.c -lm
-echo "PASS: Compiled benchmarks/reference_c cleanly."
-
-echo "=== [Gate 5/6] Parity Verification & Benchmark Regeneration (Rust vs C -O3 vs Python/SciPy) ==="
-find_python() {
-  local candidates=()
-  if [ -n "${PYTHON:-}" ]; then candidates+=("$PYTHON"); fi
-  candidates+=("python3" "$HOME/bdpolicylab/.venv/bin/python3" "$HOME/econ-eval/.venv/bin/python3")
-  for py in "${candidates[@]}"; do
-    if command -v "$py" >/dev/null 2>&1 || [ -x "$py" ]; then
-      if "$py" -c "import numpy, scipy" >/dev/null 2>&1; then
-        echo "$py"
-        return 0
-      fi
-    fi
-  done
-  return 1
-}
-
-if PY_BIN="$(find_python)"; then
-  "$PY_BIN" benchmarks/check.py
-elif command -v uv >/dev/null 2>&1; then
-  uv run --with numpy --with scipy python3 benchmarks/check.py
-else
-  echo "FAIL: Could not locate Python with numpy & scipy." >&2
+if git ls-files | grep -E '(^|/)(\.(status|prompt\.txt|runner\.sh|events\.jsonl|last\.md)|.*\.(DONE|dta|log)|target/.*|__pycache__/.*|\.github/workflows/.*\.ya?ml)$'; then
+  echo "Unexpected generated or workflow files" >&2
   exit 1
 fi
-
-echo "=== [Gate 6/6] Validate benchmarks/results.json ==="
-if [ ! -s benchmarks/results.json ]; then
-  echo "FAIL: benchmarks/results.json is missing or empty." >&2
-  exit 1
-fi
-python3 -c 'import json; d = json.load(open("benchmarks/results.json")); assert "simulation_benchmarks" in d and "filter_benchmarks" in d; print("PASS: benchmarks/results.json verified (", len(d["simulation_benchmarks"]), "sim +", len(d["filter_benchmarks"]), "filter workloads).")'
-
-echo "=== ALL LOCAL VERIFICATION GATES PASSED ==="
+for file in .status .prompt.txt .runner.sh .run.log .events.jsonl .last.md test.DONE target/test __pycache__/test.pyc test.log test.dta; do
+  git check-ignore -q --no-index "$file"
+done
+export RUSTFLAGS="-C target-cpu=native"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1
+unset PYTHONOPTIMIZE
+for py in "${PYTHON:-/tmp/sota-venv/bin/python}" python3; do
+  if "$py" -c 'import scipy, numpy, statsmodels.api' 2>/dev/null; then
+    python_bin="$py"
+    break
+  fi
+done
+: "${python_bin:?Set PYTHON to an interpreter with NumPy, SciPy and statsmodels}"
+cargo fmt --all --check
+cargo test --locked --release
+cargo build --locked --release
+bin=target/release/occbin
+"$bin" models >/dev/null
+"$bin" irf --model nk_zlb --shock 0 --size -0.025 --horizon 16 >/dev/null
+"$bin" sim --model nk_collateral_zlb --periods 40 --seed 7 >/dev/null
+for mode in inversion pkf; do
+  "$bin" filter --model nk_zlb --periods 32 --mode "$mode" >/dev/null
+  "$bin" history --input data/us_nk_dsge.csv --mode "$mode" >/dev/null
+done
+"$bin" decomp --model nk_zlb --periods 32 >/dev/null
+"$python_bin" scripts/check_input.py
+for name in reference filter; do
+  clang -std=c11 -O3 -mcpu=native -Wall -Wextra -Werror "benchmarks/$name.c" -o "target/${name}_c" -lm
+done
+"$python_bin" benchmarks/check.py target/results.json
+"$python_bin" scripts/report.py "${1:-}"
+echo "All local verification gates passed"

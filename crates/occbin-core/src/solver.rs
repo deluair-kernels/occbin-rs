@@ -56,6 +56,7 @@ pub enum ConvergenceStatus {
     MaxIterationsExceeded,
     HorizonExceeded,
     SingularSystem,
+    NonFinite,
 }
 
 /// Expected binding spell for a single constraint as anticipated at a given period.
@@ -247,151 +248,12 @@ pub fn backward_recursion_in_place(
     compute_q1: bool,
     mode: SolverKernelMode,
 ) -> Result<(), LinAlgError> {
-    let n = model.n_vars;
-    let k = model.n_shocks;
-    debug_assert!(t_last <= ws.h);
-
-    if t_last == 0 {
-        // Pure reference regime: x_1 = P_ref x_0 + Q_ref eps_1 (plus news shocks if present)
-        if compute_q1 {
-            ws.q1_buf.copy_from(&model.ref_solution.q);
-        }
-        ws.shock_impact.fill(0.0);
-        dgemv_add(&mut ws.shock_impact, &model.ref_solution.q, eps1);
-        return Ok(());
-    }
-
-    for tau_idx in (0..t_last).rev() {
-        let r = regimes[tau_idx] as usize;
-        let reg = &model.regimes[r];
-
-        // 1. Form M_tau = B_r + A_r * P_{tau+1}
-        ws.m_lu.copy_from(&reg.b);
-        if tau_idx + 1 == t_last {
-            // Next period is reference regime P_ref
-            match mode {
-                SolverKernelMode::SparseCols => {
-                    dgemm_add_active(
-                        &mut ws.m_lu,
-                        &reg.a,
-                        &model.ref_solution.p,
-                        &reg.a_active_cols,
-                        &model.p_ref_active_cols,
-                    );
-                }
-                SolverKernelMode::Dense => {
-                    dgemm_add(&mut ws.m_lu, &reg.a, &model.ref_solution.p);
-                }
-            }
-        } else {
-            let p_next = &ws.p_store[tau_idx + 1];
-            match mode {
-                SolverKernelMode::SparseCols => {
-                    dgemm_add_active(
-                        &mut ws.m_lu,
-                        &reg.a,
-                        p_next,
-                        &reg.a_active_cols,
-                        &ws.p_active[tau_idx + 1],
-                    );
-                }
-                SolverKernelMode::Dense => {
-                    dgemm_add(&mut ws.m_lu, &reg.a, p_next);
-                }
-            }
-        }
-
-        // 2. LU factor M_tau in-place
-        lu_factor_inplace(&mut ws.m_lu.data, &mut ws.piv, n)?;
-
-        // 3. Solve M_tau * P_tau = -C_r
-        let p_cur = &mut ws.p_store[tau_idx];
-        match mode {
-            SolverKernelMode::SparseCols => {
-                let n_act = reg.c_active_cols.len();
-                let need_clear = ws.p_active[tau_idx] != reg.c_active_cols;
-                if need_clear {
-                    p_cur.fill_zero();
-                    ws.p_active[tau_idx].clear();
-                    ws.p_active[tau_idx].extend_from_slice(&reg.c_active_cols);
-                }
-                if n_act > 0 {
-                    let slice = &mut ws.rhs_p[0..n * n_act];
-                    slice.copy_from_slice(&reg.neg_c_active);
-                    lu_solve_mat_inplace(&ws.m_lu.data, &ws.piv, n, n_act, slice);
-                    for (j_loc, &col_idx) in reg.c_active_cols.iter().enumerate() {
-                        p_cur
-                            .col_mut(col_idx)
-                            .copy_from_slice(&slice[j_loc * n..(j_loc + 1) * n]);
-                    }
-                }
-            }
-            SolverKernelMode::Dense => {
-                p_cur.data.copy_from_slice(&reg.neg_c_dense);
-                lu_solve_mat_inplace(&ws.m_lu.data, &ws.piv, n, n, &mut p_cur.data);
-            }
-        }
-
-        // 4. Solve M_tau * d_tau = -(D_r + A_r * d_{tau+1} [+ E_r * eps_tau for anticipated tau >= 2])
-        for i in 0..n {
-            ws.rhs_d[i] = -reg.d[i];
-        }
-        if tau_idx + 1 < t_last {
-            // rhs_d -= A_r * d_{tau+1}
-            let d_next = &ws.d_store[tau_idx + 1];
-            // Compute A_r * d_next directly into rhs_d with negative sign:
-            for &col_idx in &reg.a_active_cols {
-                let val = -unsafe { *d_next.get_unchecked(col_idx) };
-                if val != 0.0 {
-                    crate::linalg::daxpy_inplace(&mut ws.rhs_d, reg.a.col(col_idx), val);
-                }
-            }
-        }
-        if tau_idx >= 1 {
-            if let Some(news) = news_shocks {
-                if tau_idx < news.len() {
-                    let eps_tau = news[tau_idx];
-                    for j in 0..k {
-                        let ej = -eps_tau[j];
-                        if ej != 0.0 {
-                            crate::linalg::daxpy_inplace(&mut ws.rhs_d, reg.e.col(j), ej);
-                        }
-                    }
-                }
-            }
-        }
-        lu_solve_vec_inplace(&ws.m_lu.data, &ws.piv, n, &mut ws.rhs_d);
-        ws.d_store[tau_idx].copy_from_slice(&ws.rhs_d);
-
-        // 5. At tau == 1 (tau_idx == 0), compute Q_1 (if requested) and/or shock_impact = -M_1^{-1} E_r eps_1
-        if tau_idx == 0 {
-            if compute_q1 {
-                for i in 0..reg.e.data.len() {
-                    ws.q1_buf.data[i] = -reg.e.data[i];
-                }
-                lu_solve_mat_inplace(&ws.m_lu.data, &ws.piv, n, k, &mut ws.q1_buf.data);
-                ws.shock_impact.fill(0.0);
-                dgemv_add(&mut ws.shock_impact, &ws.q1_buf, eps1);
-            } else {
-                // Single vector solve M_1 * impact = -E_r * eps_1 (faster than k-RHS matrix solve!)
-                ws.shock_impact.fill(0.0);
-                for j in 0..k {
-                    let ej = -eps1[j];
-                    if ej != 0.0 {
-                        crate::linalg::daxpy_inplace(&mut ws.shock_impact, reg.e.col(j), ej);
-                    }
-                }
-                lu_solve_vec_inplace(&ws.m_lu.data, &ws.piv, n, &mut ws.shock_impact);
-            }
-        }
-    }
-
-    Ok(())
+    ws.ensure_horizon(t_last);
+    ws.regime_guess[..t_last].copy_from_slice(&regimes[..t_last]);
+    backward_recursion_from_workspace(model, ws, t_last, eps1, news_shocks, compute_q1, mode)
 }
 
-/// Forward simulate `x_1 .. x_H` in `ws.x_traj` using the decision rules computed by
-/// `backward_recursion_in_place` and evaluate the implied regime sequence `ws.regime_next[0..H]`.
-#[inline]
+/// Propagate the guessed rules and re-evaluate all constraints.
 pub fn forward_check_in_place(
     model: &OccBinModel,
     ws: &mut OccBinWorkspace,
@@ -415,7 +277,12 @@ pub fn forward_check_in_place(
             cur_slice.copy_from_slice(&ws.d_store[tau - 1]);
             match mode {
                 SolverKernelMode::SparseCols => {
-                    dgemv_add_active(cur_slice, &ws.p_store[tau - 1], prev_slice, &ws.p_active[tau - 1]);
+                    dgemv_add_active(
+                        cur_slice,
+                        &ws.p_store[tau - 1],
+                        prev_slice,
+                        &ws.p_active[tau - 1],
+                    );
                 }
                 SolverKernelMode::Dense => {
                     dgemv_add(cur_slice, &ws.p_store[tau - 1], prev_slice);
@@ -430,7 +297,12 @@ pub fn forward_check_in_place(
             cur_slice.fill(0.0);
             match mode {
                 SolverKernelMode::SparseCols => {
-                    dgemv_add_active(cur_slice, &model.ref_solution.p, prev_slice, &model.p_ref_active_cols);
+                    dgemv_add_active(
+                        cur_slice,
+                        &model.ref_solution.p,
+                        prev_slice,
+                        &model.p_ref_active_cols,
+                    );
                 }
                 SolverKernelMode::Dense => {
                     dgemv_add(cur_slice, &model.ref_solution.p, prev_slice);
@@ -529,6 +401,21 @@ pub fn extract_realized_spells(regimes: &[u8], n_constraints: usize) -> Vec<Real
     spells
 }
 
+impl SimulationResult {
+    /// Return the first failure, if any. Later states depend on this solve.
+    pub fn check_convergence(&self) -> Result<(), (usize, ConvergenceStatus)> {
+        for (t, &status) in self.statuses.iter().enumerate() {
+            if !matches!(
+                status,
+                ConvergenceStatus::Converged | ConvergenceStatus::CurbRetrenchConverged
+            ) {
+                return Err((t, status));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Solve a single-period OccBin guess-and-verify problem in-place in `ws` (zero allocation!).
 ///
 /// If `warm_guess` is `Some(g)`, initializes `ws.regime_guess` from `g`; otherwise initializes to `0` (reference).
@@ -544,6 +431,7 @@ pub fn solve_period_in_place(
     opts: &SolverOptions,
 ) -> (ConvergenceStatus, usize, usize) {
     let h = opts.max_horizon;
+    assert!(h > 0, "horizon must be positive");
     ws.ensure_horizon(h);
     if let Some(g) = warm_guess {
         let copy_len = g.len().min(h);
@@ -566,19 +454,28 @@ fn solve_period_with_current_guess(
     opts: &SolverOptions,
 ) -> (ConvergenceStatus, usize, usize) {
     let h = opts.max_horizon;
+    if !x0.iter().chain(eps1).all(|v| v.is_finite())
+        || news_shocks.is_some_and(|news| {
+            news.iter()
+                .skip(1)
+                .any(|e| e.iter().any(|v| !v.is_finite()))
+        })
+    {
+        return (ConvergenceStatus::NonFinite, 0, 0);
+    }
     ws.visited.clear();
     let mut curbed = false;
 
     for iter in 1..=opts.max_iter {
         let t_bind = last_binding_period(&ws.regime_guess[..h]);
-        let t_news = news_shocks.map(|ns| ns.len()).unwrap_or(0);
+        let t_news = news_shocks
+            .and_then(|ns| ns.iter().rposition(|e| e.iter().any(|&x| x != 0.)))
+            .filter(|&i| i > 0)
+            .map_or(0, |i| i + 1);
         let t_last = t_bind.max(t_news);
         if t_last >= h {
             return (ConvergenceStatus::HorizonExceeded, iter, t_bind);
         }
-
-        let guess_hash = hash_regimes(&ws.regime_guess[..h]);
-        ws.visited.push(guess_hash);
 
         if backward_recursion_from_workspace(
             model,
@@ -594,8 +491,24 @@ fn solve_period_with_current_guess(
             return (ConvergenceStatus::SingularSystem, iter, t_bind);
         }
 
-        forward_check_in_place(model, ws, x0, eps1, news_shocks, t_last, h, opts.kernel_mode);
+        forward_check_in_place(
+            model,
+            ws,
+            x0,
+            eps1,
+            news_shocks,
+            t_last,
+            h,
+            opts.kernel_mode,
+        );
 
+        if !ws.x_traj[1]
+            .iter()
+            .chain(&ws.x_traj[h])
+            .all(|v| v.is_finite())
+        {
+            return (ConvergenceStatus::NonFinite, iter, t_bind);
+        }
         if ws.regime_next[..h] == ws.regime_guess[..h] {
             let status = if curbed {
                 ConvergenceStatus::CurbRetrenchConverged
@@ -605,6 +518,7 @@ fn solve_period_with_current_guess(
             return (status, iter, t_bind);
         }
 
+        ws.visited.push(hash_regimes(&ws.regime_guess[..h]));
         let next_hash = hash_regimes(&ws.regime_next[..h]);
         if opts.curb_retrench && ws.visited.contains(&next_hash) {
             curbed = true;
@@ -634,7 +548,11 @@ fn solve_period_with_current_guess(
     }
 
     let t_last = last_binding_period(&ws.regime_guess[..h]);
-    (ConvergenceStatus::MaxIterationsExceeded, opts.max_iter, t_last)
+    (
+        ConvergenceStatus::MaxIterationsExceeded,
+        opts.max_iter,
+        t_last,
+    )
 }
 
 /// Zero-allocation version of `backward_recursion_in_place` that reads `ws.regime_guess` directly.
@@ -649,7 +567,7 @@ pub fn backward_recursion_from_workspace(
 ) -> Result<(), LinAlgError> {
     let n = model.n_vars;
     let k = model.n_shocks;
-    debug_assert!(t_last <= ws.h);
+    assert!(t_last <= ws.h);
 
     if t_last == 0 {
         if compute_q1 {
@@ -722,6 +640,8 @@ pub fn backward_recursion_from_workspace(
                 }
             }
             SolverKernelMode::Dense => {
+                ws.p_active[tau_idx].clear();
+                ws.p_active[tau_idx].extend_from_slice(&reg.c_active_cols);
                 p_cur.data.copy_from_slice(&reg.neg_c_dense);
                 lu_solve_mat_inplace(&ws.m_lu.data, &ws.piv, n, n, &mut p_cur.data);
             }
@@ -733,7 +653,7 @@ pub fn backward_recursion_from_workspace(
         if tau_idx + 1 < t_last {
             let d_next = &ws.d_store[tau_idx + 1];
             for &col_idx in &reg.a_active_cols {
-                let val = -unsafe { *d_next.get_unchecked(col_idx) };
+                let val = -d_next[col_idx];
                 if val != 0.0 {
                     crate::linalg::daxpy_inplace(&mut ws.rhs_d, reg.a.col(col_idx), val);
                 }
@@ -791,13 +711,12 @@ pub fn solve_period_zero_alloc(
     opts: &SolverOptions,
 ) -> (ConvergenceStatus, usize, usize) {
     let h = opts.max_horizon;
+    assert!(h > 0, "horizon must be positive");
     ws.ensure_horizon(h);
 
     if warm_shift_from_prev {
         // Shift previous converged regime sequence left by 1 period
-        for i in 0..(h - 1) {
-            ws.regime_guess[i] = ws.regime_guess[i + 1];
-        }
+        ws.regime_guess.copy_within(1..h, 0);
         ws.regime_guess[h - 1] = 0;
     } else {
         ws.regime_guess[..h].fill(0);
@@ -843,6 +762,7 @@ pub fn compute_period1_decision_rule(
     mode: SolverKernelMode,
 ) -> Result<PeriodDecisionRule, LinAlgError> {
     let h = regimes.len();
+    assert!(h > 0, "horizon must be positive");
     ws.ensure_horizon(h);
     ws.regime_guess[..h].copy_from_slice(regimes);
     let t_last = last_binding_period(&ws.regime_guess[..h]);
@@ -856,7 +776,11 @@ pub fn compute_period1_decision_rule(
             model.ref_solution.q.clone(),
         )
     } else {
-        (ws.p_store[0].clone(), ws.d_store[0].clone(), ws.q1_buf.clone())
+        (
+            ws.p_store[0].clone(),
+            ws.d_store[0].clone(),
+            ws.q1_buf.clone(),
+        )
     };
     Ok(PeriodDecisionRule {
         p1,
@@ -944,7 +868,8 @@ pub fn simulate_piecewise(
 }
 
 /// Pure zero-allocation hot-loop multi-period simulation writing directly into caller-provided
-/// flat buffer `out_states` (`T_sim * n_vars`), returning `(total_iterations, checksum)`.
+/// flat buffer `out_states` (`T_sim * n_vars`), returning `(total_iterations, binding_periods)`.
+/// Panics on nonconvergence. Use `try_simulate_piecewise_flat_into` for recoverable errors.
 /// Used for in-process microbenchmarking without per-period Vec allocations.
 pub fn simulate_piecewise_flat_into(
     model: &OccBinModel,
@@ -956,29 +881,54 @@ pub fn simulate_piecewise_flat_into(
     out_states: &mut [f64],
     out_regimes: &mut [u8],
 ) -> (usize, usize) {
+    try_simulate_piecewise_flat_into(
+        model,
+        ws,
+        x0,
+        shocks_flat,
+        t_sim,
+        opts,
+        out_states,
+        out_regimes,
+    )
+    .expect("OccBin path failed")
+}
+
+/// Checked flat simulation. On failure only periods before the returned index are valid.
+pub fn try_simulate_piecewise_flat_into(
+    model: &OccBinModel,
+    ws: &mut OccBinWorkspace,
+    x0: &[f64],
+    shocks_flat: &[f64],
+    t_sim: usize,
+    opts: &SolverOptions,
+    out_states: &mut [f64],
+    out_regimes: &mut [u8],
+) -> Result<(usize, usize), (usize, ConvergenceStatus)> {
     let n = model.n_vars;
     let k = model.n_shocks;
-    debug_assert_eq!(shocks_flat.len(), t_sim * k);
-    debug_assert_eq!(out_states.len(), t_sim * n);
-    debug_assert_eq!(out_regimes.len(), t_sim);
+    assert_eq!(shocks_flat.len(), t_sim * k);
+    assert_eq!(out_states.len(), t_sim * n);
+    assert_eq!(out_regimes.len(), t_sim);
 
-    let mut x_prev = vec![0.0; n];
-    x_prev.copy_from_slice(x0);
     let mut total_iters = 0usize;
     let mut binding_periods = 0usize;
 
     for t in 0..t_sim {
         let eps_t = &shocks_flat[t * k..(t + 1) * k];
-        let (_status, iters, _t_last) = solve_period_zero_alloc(
-            model,
-            ws,
-            &x_prev,
-            eps_t,
-            None,
-            t > 0,
-            false,
-            opts,
-        );
+        let x_prev = if t == 0 {
+            x0
+        } else {
+            &out_states[(t - 1) * n..t * n]
+        };
+        let (status, iters, _t_last) =
+            solve_period_zero_alloc(model, ws, x_prev, eps_t, None, t > 0, false, opts);
+        if !matches!(
+            status,
+            ConvergenceStatus::Converged | ConvergenceStatus::CurbRetrenchConverged
+        ) {
+            return Err((t, status));
+        }
         total_iters += iters;
         let reg1 = ws.regime_guess[0];
         if reg1 != 0 {
@@ -986,7 +936,58 @@ pub fn simulate_piecewise_flat_into(
         }
         out_regimes[t] = reg1;
         out_states[t * n..(t + 1) * n].copy_from_slice(&ws.x_traj[1]);
-        x_prev.copy_from_slice(&ws.x_traj[1]);
     }
-    (total_iters, binding_periods)
+    Ok((total_iters, binding_periods))
+}
+
+/// Simulate independent histories, with one reusable workspace per worker.
+/// Inputs and outputs are path-major, then time-major. Each path starts at x0.
+/// Errors give the zero-based path, quarter and failure status.
+pub fn simulate_batch_into(
+    model: &OccBinModel,
+    x0: &[f64],
+    shocks: &[f64],
+    periods: usize,
+    opts: &SolverOptions,
+    workers: usize,
+    states: &mut [f64],
+    regimes: &mut [u8],
+) -> Result<(), (usize, usize, ConvergenceStatus)> {
+    assert!(periods > 0 && workers > 0 && model.n_shocks > 0);
+    let stride = periods * model.n_shocks;
+    assert_eq!(shocks.len() % stride, 0);
+    let count = shocks.len() / stride;
+    assert_eq!(states.len(), count * periods * model.n_vars);
+    assert_eq!(regimes.len(), count * periods);
+    if count == 0 {
+        return Ok(());
+    }
+    let block = count.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (i, ((e, x), g)) in shocks
+            .chunks(block * stride)
+            .zip(states.chunks_mut(block * periods * model.n_vars))
+            .zip(regimes.chunks_mut(block * periods))
+            .enumerate()
+        {
+            handles.push(scope.spawn(move || {
+                let mut ws = OccBinWorkspace::new(model, opts.max_horizon);
+                for (j, ((e, x), g)) in e
+                    .chunks_exact(stride)
+                    .zip(x.chunks_exact_mut(periods * model.n_vars))
+                    .zip(g.chunks_exact_mut(periods))
+                    .enumerate()
+                {
+                    try_simulate_piecewise_flat_into(model, &mut ws, x0, e, periods, opts, x, g)
+                        .map_err(|(t, s)| (i * block + j, t, s))?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("simulation thread panicked")?;
+        }
+        Ok(())
+    })
 }

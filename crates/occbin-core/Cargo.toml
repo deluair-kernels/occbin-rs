@@ -8,3 +8,6 @@ authors.workspace = true
 description = "High-performance piecewise-linear DSGE solver (OccBin), state-dependent IRFs, Inversion Filter, and Piecewise-Linear Kalman Filter/Smoother in pure Rust with ARM64 NEON acceleration."
 
 [dependencies]
+csv = "1.4"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+nalgebra = { version = "0.33", default-features = false, features = ["std"] }
